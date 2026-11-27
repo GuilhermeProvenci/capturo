@@ -4,8 +4,9 @@
 /shots/
 *.log
 
-# this computer's build setup (crates kept on another drive)
+# this computer's build setup (libraries kept offline in vendor/)
 /.cargo/
+/vendor/
 
 # study notes about the original program (kept local)
 /MECHANICS.md
