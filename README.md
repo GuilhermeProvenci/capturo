@@ -1,0 +1,55 @@
+<p align="center">
+  <img src="assets/logo.png" width="112" alt="Capturo">
+</p>
+
+<h1 align="center">Capturo</h1>
+
+<p align="center">Capturas de tela, anotações e gravação de vídeo para Windows — leve, rápido e em português.</p>
+
+<p align="center">
+  <a href="../../releases/latest"><b>⬇ Baixar o instalador</b></a>
+</p>
+
+## O que ele faz
+
+- **Print Screen** abre a seleção de área em qualquer lugar, com lupa de pixels, encaixe em janelas e o tamanho da seleção.
+- **Modos de captura:** área, tela inteira, todas as telas, janela, última área, com atraso e conta-gotas de cor.
+- **Editor:** seta, linha, retângulo, elipse, texto, numeração (1 2 3, A B C, I II III), marca-texto, desfoque/pixelização, caneta, lupa, recorte, redimensionar e moldura com sombra. Desfazer/refazer, copiar e salvar (PNG, JPEG, BMP).
+- **Vídeo:** grava a tela inteira ou uma área em MP4 (usa o FFmpeg; o instalador pode baixá-lo para você).
+- **Galeria** das capturas recentes, com miniaturas, copiar, mostrar na pasta e excluir (para a Lixeira).
+- **Fica na bandeja** perto do relógio: fechar a janela não encerra o programa e os atalhos continuam valendo. Pode iniciar com o Windows.
+- **Tema claro, escuro ou seguindo o Windows**, escolhido já na instalação e alterável nas Configurações.
+- **Importar do Screenpresso:** traz as capturas e vídeos (ou passa a usar a mesma pasta) para você poder desinstalá-lo.
+
+## Atalhos
+
+| Tecla | Ação |
+|---|---|
+| Print Screen | Capturar uma área |
+| Alt + Print Screen | Capturar a janela ativa |
+| Shift + Print Screen | Capturar a última área |
+| Ctrl + Shift + Alt + Print Screen | Capturar a tela inteira |
+| Ctrl + Print Screen | Gravar / parar vídeo da tela |
+| Ctrl + Shift + Print Screen | Gravar vídeo de uma área |
+| Win + Print Screen | Abrir a galeria |
+
+No editor: `V` selecionar, `A` seta, `L` linha, `R` retângulo, `E` elipse, `T` texto, `N` numeração, `H` marca-texto, `B` desfocar, `P` caneta, `M` lupa, `C` recortar; `Ctrl+Z`/`Ctrl+Y`, `Ctrl+C`, `Ctrl+S`, `Delete`.
+
+## Instalação
+
+Baixe `Capturo-Setup-<versão>.exe` em [Releases](../../releases/latest) e execute. Não precisa de administrador (instala só para o seu usuário).
+
+> O instalador não é assinado digitalmente, então o Windows SmartScreen pode avisar na primeira vez: clique em **Mais informações → Executar assim mesmo**.
+
+## Compilar
+
+Precisa do [Rust](https://rustup.rs) (Windows, MSVC) e, para o instalador, do [Inno Setup 6.7+](https://jrsoftware.org/isdl.php).
+
+```powershell
+cargo build --release                      # target\release\capturo.exe
+.\installer\build-installer.ps1            # dist\Capturo-Setup-<versão>.exe
+```
+
+O ícone é embutido no `.exe` pelo `rc.exe` do Windows SDK quando ele está instalado. As imagens de `assets/` são geradas pelo próprio programa: `capturo --write-assets assets`.
+
+Feito com [egui](https://github.com/emilk/egui), [xcap](https://github.com/nashaofu/xcap), [tiny-skia](https://github.com/RazrFalcon/tiny-skia) e [global-hotkey](https://github.com/tauri-apps/global-hotkey).

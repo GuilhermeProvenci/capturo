@@ -1,0 +1,1433 @@
+//! The main window: capture modes on the left, the gallery of captures in the middle, the editor
+//! when a picture is opened, plus the capture flow (hide window → grab → select → save).
+
+use crate::capture::{self, Desktop, IRect, WinInfo};
+use crate::editor::{self, Editor, EditorEvent};
+use crate::gallery::{self, Gallery, ItemKind};
+use crate::hotkeys::{HotAction, Hotkeys};
+use crate::overlay::{Overlay, OverlayMode, OverlayResult};
+use crate::settings::{AfterCapture, FilenameType, Settings, Theme};
+use crate::ui_kit::{self, Icon, ACCENT, DANGER};
+use crate::video::{self, Recorder};
+use crate::import;
+use crate::tray::{self, TrayEvent};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use ab_glyph::FontArc;
+use egui::{pos2, vec2, Align2, Color32, Context, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, ViewportCommand};
+use image::RgbaImage;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub const TITLE: &str = "Capturo";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureMode {
+    Region,
+    FullScreen,
+    AllScreens,
+    Window(u32),
+    ActiveWindow,
+    LastRegion,
+    Delayed,
+    Color,
+    Video,
+    VideoRegion,
+}
+
+enum Flow {
+    Idle,
+    /// The main window was moved away; grab the desktop after a short pause.
+    Hiding { mode: CaptureMode, at: Instant },
+    /// Delayed capture: a small countdown is shown until `until`.
+    Countdown { mode: CaptureMode, until: Instant },
+}
+
+struct ScreenshotState {
+    path: PathBuf,
+    frames: u32,
+    requested: bool,
+}
+
+pub struct App {
+    settings: Settings,
+    gallery: Gallery,
+    editor: Option<Editor>,
+    flow: Flow,
+    overlay: Option<Overlay>,
+    recorder: Option<Recorder>,
+    hotkeys: Option<Hotkeys>,
+    hotkey_error: Option<String>,
+    font: FontArc,
+    toasts: Vec<(String, Instant)>,
+    show_settings: bool,
+    window_picker: Option<Vec<WinInfo>>,
+    confirm_delete: Option<PathBuf>,
+    saved_pos: Option<Pos2>,
+    shot: Option<ScreenshotState>,
+    ffmpeg: Option<PathBuf>,
+    applied_dark: Option<bool>,
+    tray_rx: Option<Receiver<TrayEvent>>,
+    /// The current capture was started while the window was in the tray.
+    from_tray: bool,
+    quitting: bool,
+    import_ui: Option<ImportUi>,
+    /// Started with --tray: frames left before hiding (eframe shows the window after its first frame).
+    hide_after_frames: u32,
+    theme_checked: Instant,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ImportMode {
+    UseFolder,
+    Copy,
+}
+
+struct ImportUi {
+    found: Option<import::Found>,
+    mode: ImportMode,
+    with_settings: bool,
+    progress: Option<Arc<import::Progress>>,
+    done: Option<String>,
+}
+
+impl ImportUi {
+    fn new() -> ImportUi {
+        let found = import::detect();
+        ImportUi { found, mode: ImportMode::UseFolder, with_settings: true, progress: None, done: None }
+    }
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_hidden: bool) -> App {
+        let mut settings = if screenshot.is_some() { Settings::default() } else { Settings::load() };
+        if screenshot.is_some() {
+            settings.hotkeys_enabled = false;
+            // `--theme dark|light` picks the look of a check picture
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(t) = args.iter().position(|a| a == "--theme").and_then(|i| args.get(i + 1)) {
+                settings.theme = if t == "dark" { Theme::Dark } else { Theme::Light };
+            }
+        }
+        let ctx = &cc.egui_ctx;
+        let mut gallery = Gallery::new();
+        if screenshot.is_some() {
+            gallery.load_demo(ctx);
+        } else {
+            let _ = std::fs::create_dir_all(&settings.folder);
+        }
+        let (hotkeys, hotkey_error) = if settings.hotkeys_enabled {
+            match Hotkeys::register(ctx) {
+                Ok(h) => (Some(h), None),
+                Err(e) => (None, Some(e)),
+            }
+        } else {
+            (None, None)
+        };
+        let ffmpeg = video::find_ffmpeg(&settings.ffmpeg_path);
+        *gallery.ffmpeg.lock().unwrap() = ffmpeg.clone();
+        // the notification-area icon (not in check/screenshot runs)
+        let tray_rx = if screenshot.is_none() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
+                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+                _ => 0,
+            };
+            if hwnd != 0 {
+                let rx = tray::init(ctx, hwnd);
+                if start_hidden {
+                    tray::mark_hidden();
+                }
+                Some(rx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let font = editor::load_font();
+        // `--demo-editor` (with --screenshot) shows the editor with sample annotations.
+        let editor = if screenshot.is_some() && std::env::args().any(|a| a == "--demo-editor") {
+            let mut ed = Editor::new(demo_picture(), None, font.clone());
+            ed.add_demo_shapes();
+            Some(ed)
+        } else {
+            None
+        };
+        App {
+            settings,
+            gallery,
+            editor,
+            flow: Flow::Idle,
+            overlay: None,
+            recorder: None,
+            hotkeys,
+            hotkey_error,
+            font,
+            toasts: Vec::new(),
+            show_settings: false,
+            window_picker: None,
+            confirm_delete: None,
+            saved_pos: None,
+            shot: screenshot.map(|path| ScreenshotState { path, frames: 0, requested: false }),
+            ffmpeg,
+            applied_dark: None,
+            tray_rx,
+            from_tray: false,
+            quitting: false,
+            import_ui: None,
+            hide_after_frames: if start_hidden { 3 } else { 0 },
+            theme_checked: Instant::now(),
+        }
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        if tray::is_hidden() {
+            // the window is in the tray: say it with a notification instead
+            tray::balloon("Capturo", &msg);
+        }
+        self.toasts.push((msg, Instant::now()));
+    }
+
+    /// Back to how things were before the capture: in the tray, or the window in its place.
+    fn back(&mut self, ctx: &Context) {
+        if self.from_tray {
+            self.from_tray = false;
+            self.saved_pos = None;
+            tray::hide_main();
+        } else {
+            self.restore_main(ctx);
+        }
+    }
+
+    fn quit(&mut self, ctx: &Context) {
+        self.quitting = true;
+        if self.recorder.is_some() {
+            self.stop_recording(ctx);
+        }
+        tray::remove();
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    // ------------------------------------------------------------------ capture flow
+
+    fn start_capture(&mut self, ctx: &Context, mode: CaptureMode) {
+        if self.overlay.is_some() || !matches!(self.flow, Flow::Idle) {
+            return;
+        }
+        if self.recorder.is_some() {
+            if matches!(mode, CaptureMode::Video | CaptureMode::VideoRegion) {
+                self.stop_recording(ctx);
+            } else {
+                self.toast("Termine a gravação antes de capturar.");
+            }
+            return;
+        }
+        if matches!(mode, CaptureMode::Video | CaptureMode::VideoRegion) && self.ffmpeg.is_none() {
+            self.ffmpeg = video::find_ffmpeg(&self.settings.ffmpeg_path);
+            if self.ffmpeg.is_none() {
+                self.toast("Para gravar vídeo é preciso o FFmpeg. Indique o arquivo ffmpeg.exe nas Configurações.");
+                self.show_settings = true;
+                return;
+            }
+        }
+        if mode == CaptureMode::ActiveWindow {
+            // the window that had focus when the hotkey was pressed
+            match capture::grab_focused_window(TITLE) {
+                Some((_, img)) => {
+                    self.finish_image(ctx, img);
+                    return;
+                }
+                None => {
+                    self.open_window_picker();
+                    return;
+                }
+            }
+        }
+        if let Some(ed) = &self.editor {
+            if ed.modified {
+                self.toast("Salve ou feche a imagem aberta antes de capturar.");
+                return;
+            }
+        }
+        self.hide_main(ctx);
+        self.flow = if mode == CaptureMode::Delayed {
+            Flow::Countdown { mode: CaptureMode::Region, until: Instant::now() + Duration::from_secs(self.settings.delay_secs as u64) }
+        } else {
+            Flow::Hiding { mode, at: Instant::now() + Duration::from_millis(320) }
+        };
+        ctx.request_repaint();
+    }
+
+    fn hide_main(&mut self, ctx: &Context) {
+        if self.saved_pos.is_none() {
+            self.saved_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+        }
+        // Moving the window away (instead of hiding it) keeps it drawing.
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(-30000.0, -30000.0)));
+    }
+
+    fn restore_main(&mut self, ctx: &Context) {
+        self.from_tray = false;
+        if tray::is_hidden() {
+            tray::wake(false);
+        }
+        if let Some(p) = self.saved_pos.take() {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn run_flow(&mut self, ctx: &Context) {
+        match self.flow {
+            Flow::Idle => {}
+            Flow::Countdown { mode, until } => {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.as_millis() > 350 {
+                    show_countdown(ctx, left.as_secs_f32().ceil() as u32);
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                } else {
+                    // let the countdown window disappear before grabbing
+                    self.flow = Flow::Hiding { mode, at: until };
+                    ctx.request_repaint_after(left);
+                }
+            }
+            Flow::Hiding { mode, at } => {
+                if Instant::now() < at {
+                    ctx.request_repaint_after(at - Instant::now());
+                    return;
+                }
+                self.flow = Flow::Idle;
+                self.grab(ctx, mode);
+            }
+        }
+    }
+
+    fn grab(&mut self, ctx: &Context, mode: CaptureMode) {
+        if let CaptureMode::Window(id) = mode {
+            match capture::grab_window(id) {
+                Ok(img) => self.finish_image(ctx, img),
+                Err(e) => {
+                    self.restore_main(ctx);
+                    self.toast(format!("Não foi possível capturar a janela: {e}"));
+                }
+            }
+            return;
+        }
+        let desktop = match capture::grab_desktop(TITLE) {
+            Ok(d) => d,
+            Err(e) => {
+                self.restore_main(ctx);
+                self.toast(format!("Não foi possível capturar a tela: {e}"));
+                return;
+            }
+        };
+        let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
+        let saved_center = self.saved_pos.map(|p| ((p.x * ppp) as i32 - desktop.origin.0 + 200, (p.y * ppp) as i32 - desktop.origin.1 + 200)).unwrap_or((10, 10));
+        match mode {
+            CaptureMode::FullScreen => {
+                let m = desktop.monitor_at(saved_center.0, saved_center.1);
+                match desktop.crop(m) {
+                    Some(img) => self.finish_image(ctx, img),
+                    None => self.restore_main(ctx),
+                }
+            }
+            CaptureMode::AllScreens => {
+                let img = desktop.image.clone();
+                self.finish_image(ctx, img);
+            }
+            CaptureMode::LastRegion => match self.settings.last_region {
+                Some([x, y, w, h]) => {
+                    let r = IRect { x: x - desktop.origin.0, y: y - desktop.origin.1, w, h };
+                    match desktop.crop(r) {
+                        Some(img) => self.finish_image(ctx, img),
+                        None => self.open_overlay(ctx, OverlayMode::Region, desktop),
+                    }
+                }
+                None => self.open_overlay(ctx, OverlayMode::Region, desktop),
+            },
+            CaptureMode::Video => {
+                let m = desktop.monitor_at(saved_center.0, saved_center.1);
+                let r = IRect { x: m.x + desktop.origin.0, y: m.y + desktop.origin.1, w: m.w, h: m.h };
+                self.start_recording(ctx, r);
+            }
+            CaptureMode::Color => self.open_overlay(ctx, OverlayMode::Color, desktop),
+            CaptureMode::VideoRegion => self.open_overlay(ctx, OverlayMode::VideoRegion, desktop),
+            _ => self.open_overlay(ctx, OverlayMode::Region, desktop),
+        }
+    }
+
+    fn open_overlay(&mut self, ctx: &Context, mode: OverlayMode, desktop: Desktop) {
+        let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
+        self.overlay = Some(Overlay::new(mode, desktop, self.settings.magnifier, self.settings.magnifier_grid, ppp));
+    }
+
+    fn run_overlay(&mut self, ctx: &Context) {
+        let Some(ov) = &mut self.overlay else { return };
+        match ov.show(ctx) {
+            OverlayResult::Pending => {}
+            OverlayResult::Cancel => {
+                self.overlay = None;
+                self.back(ctx);
+            }
+            OverlayResult::Color(c) => {
+                self.overlay = None;
+                let hex = format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
+                ctx.copy_text(hex.clone());
+                self.back(ctx);
+                self.toast(format!("Cor {hex} copiada  (RGB {}, {}, {})", c.r(), c.g(), c.b()));
+            }
+            OverlayResult::Region(r) => {
+                let ov = self.overlay.take().expect("overlay");
+                let screen_rect = IRect { x: r.x + ov.desktop.origin.0, y: r.y + ov.desktop.origin.1, w: r.w, h: r.h };
+                if ov.mode == OverlayMode::VideoRegion {
+                    self.start_recording(ctx, screen_rect);
+                } else {
+                    self.settings.last_region = Some([screen_rect.x, screen_rect.y, screen_rect.w, screen_rect.h]);
+                    self.settings.save();
+                    match ov.desktop.crop(r) {
+                        Some(img) => self.finish_image(ctx, img),
+                        None => self.restore_main(ctx),
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_image(&mut self, ctx: &Context, img: RgbaImage) {
+        let path = self.settings.next_file_name(false);
+        match editor::save_image(&img, &path, self.settings.jpeg_quality) {
+            Ok(()) => {
+                if self.settings.copy_to_clipboard {
+                    let _ = editor::copy_image(&img);
+                }
+                self.gallery.invalidate();
+                self.gallery.selected = Some(path.clone());
+                let msg = if self.settings.copy_to_clipboard { "Captura salva e copiada" } else { "Captura salva" };
+                match self.settings.after_capture {
+                    AfterCapture::Editor => {
+                        self.editor = Some(Editor::new(img, Some(path), self.font.clone()));
+                        self.restore_main(ctx);
+                    }
+                    AfterCapture::Gallery => {
+                        self.editor = None;
+                        self.restore_main(ctx);
+                    }
+                    AfterCapture::Nothing => {
+                        if self.from_tray {
+                            self.back(ctx);
+                        } else if let Some(p) = self.saved_pos.take() {
+                            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
+                        }
+                    }
+                }
+                self.toast(msg);
+            }
+            Err(e) => {
+                self.restore_main(ctx);
+                self.toast(format!("Erro ao salvar a captura: {e}"));
+            }
+        }
+    }
+
+    fn open_window_picker(&mut self) {
+        let mut list = capture::list_windows(TITLE);
+        list.retain(|w| !w.title.starts_with(TITLE));
+        self.window_picker = Some(list);
+    }
+
+    fn start_recording(&mut self, ctx: &Context, rect: IRect) {
+        let Some(ff) = self.ffmpeg.clone() else {
+            self.restore_main(ctx);
+            return;
+        };
+        let out = self.settings.next_file_name(true);
+        match Recorder::start(&ff, rect, self.settings.video_fps, self.settings.video_mouse, out) {
+            Ok(r) => {
+                self.recorder = Some(r);
+                tray::set_recording(true);
+                // keep the main window out of the recording
+            }
+            Err(e) => {
+                self.restore_main(ctx);
+                self.toast(e);
+            }
+        }
+    }
+
+    fn stop_recording(&mut self, ctx: &Context) {
+        let Some(rec) = self.recorder.take() else { return };
+        tray::set_recording(false);
+        match rec.stop() {
+            Ok(path) => {
+                if let Some(ff) = &self.ffmpeg {
+                    video::make_thumbnail(ff, &path, &gallery::thumb_path_for_video(&path));
+                }
+                self.gallery.invalidate();
+                self.gallery.selected = Some(path);
+                self.toast("Vídeo salvo");
+            }
+            Err(e) => self.toast(e),
+        }
+        self.restore_main(ctx);
+    }
+
+    fn recording_bar(&mut self, ctx: &Context) {
+        let Some(rec) = &mut self.recorder else { return };
+        if !rec.is_running() {
+            self.stop_recording(ctx);
+            return;
+        }
+        let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
+        let r = rec.rect;
+        let (bw, bh) = (230.0, 46.0);
+        // below the recorded area when there is room, otherwise inside its top-right corner
+        let below = (r.y + r.h) as f32 / ppp + 8.0;
+        let pos = if r.w < 1200 { pos2((r.x as f32 + r.w as f32 / 2.0) / ppp - bw / 2.0, below) } else { pos2((r.x + r.w) as f32 / ppp - bw - 16.0, r.y as f32 / ppp + 16.0) };
+        let elapsed = rec.elapsed_text();
+        let mut stop = false;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("capturo-recbar"),
+            egui::ViewportBuilder::default()
+                .with_title("Capturo — gravando")
+                .with_decorations(false)
+                .with_always_on_top()
+                .with_taskbar(false)
+                .with_resizable(false)
+                .with_position(pos)
+                .with_inner_size(vec2(bw, bh)),
+            |ctx, _| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(Color32::from_rgb(28, 30, 36)).inner_margin(egui::Margin::symmetric(12, 7)))
+                    .show(ctx, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            let blink = (ctx.input(|i| i.time) * 2.0) as i64 % 2 == 0;
+                            let (dot, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 6.0, if blink { DANGER } else { DANGER.gamma_multiply(0.4) });
+                            ui.label(egui::RichText::new(format!("Gravando  {elapsed}")).color(Color32::WHITE).size(14.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let b = egui::Button::new(egui::RichText::new("Parar").color(Color32::WHITE)).fill(DANGER).corner_radius(CornerRadius::same(7));
+                                if ui.add(b).clicked() {
+                                    stop = true;
+                                }
+                            });
+                        });
+                    });
+                ctx.request_repaint_after(Duration::from_millis(250));
+            },
+        );
+        if stop {
+            self.stop_recording(ctx);
+        }
+    }
+
+    // ------------------------------------------------------------------ gallery actions
+
+    fn open_item(&mut self, path: &std::path::Path) {
+        match gallery::kind_of(path) {
+            Some(ItemKind::Video) => gallery::open_with_system(path),
+            _ => {
+                if self.gallery.demo {
+                    return;
+                }
+                match Editor::open(path, self.font.clone()) {
+                    Ok(e) => self.editor = Some(e),
+                    Err(e) => self.toast(format!("Não foi possível abrir: {e}")),
+                }
+            }
+        }
+    }
+
+    fn copy_item(&mut self, path: &std::path::Path) {
+        if gallery::kind_of(path) == Some(ItemKind::Video) {
+            self.toast("Vídeos não podem ser copiados como imagem.");
+            return;
+        }
+        match image::open(path) {
+            Ok(img) => match editor::copy_image(&img.to_rgba8()) {
+                Ok(()) => self.toast("Imagem copiada"),
+                Err(e) => self.toast(format!("Não foi possível copiar: {e}")),
+            },
+            Err(e) => self.toast(format!("Não foi possível abrir: {e}")),
+        }
+    }
+
+    fn delete_item(&mut self, path: &std::path::Path) {
+        let res = if self.settings.use_recycle_bin { trash::delete(path).map_err(|e| e.to_string()) } else { std::fs::remove_file(path).map_err(|e| e.to_string()) };
+        match res {
+            Ok(()) => {
+                let thumb = gallery::thumb_path_for_video(path);
+                let _ = std::fs::remove_file(thumb);
+                self.gallery.invalidate();
+                self.gallery.selected = None;
+                self.toast(if self.settings.use_recycle_bin { "Movido para a Lixeira" } else { "Arquivo excluído" });
+            }
+            Err(e) => self.toast(format!("Não foi possível excluir: {e}")),
+        }
+    }
+
+    fn request_delete(&mut self, path: PathBuf) {
+        if self.gallery.demo {
+            return;
+        }
+        if self.settings.confirm_delete {
+            self.confirm_delete = Some(path);
+        } else {
+            self.delete_item(&path);
+        }
+    }
+
+    fn import_dropped(&mut self, ctx: &Context) {
+        let files = ctx.input(|i| i.raw.dropped_files.clone());
+        let mut n = 0;
+        for f in files {
+            let Some(p) = f.path else { continue };
+            if gallery::kind_of(&p).is_none() {
+                continue;
+            }
+            let dest = self.settings.folder.join(p.file_name().unwrap_or_default());
+            if dest != p && std::fs::copy(&p, &dest).is_ok() {
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.gallery.invalidate();
+            self.toast(format!("{n} arquivo(s) adicionado(s) à galeria"));
+        }
+    }
+
+    // ------------------------------------------------------------------ views
+
+    fn home(&mut self, ctx: &Context) {
+        let pal = ui_kit::palette(self.settings.dark_mode);
+        let mut action: Option<CaptureMode> = None;
+
+        egui::TopBottomPanel::top("home-top")
+            .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(20, 12)).stroke(Stroke::new(1.0, pal.border)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(8), ACCENT);
+                    ui_kit::draw_icon(ui.painter(), r.shrink(6.0), Icon::Region, Color32::WHITE);
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(TITLE).size(19.0).strong());
+                    ui.label(egui::RichText::new("capturas de tela e gravações").size(13.0).color(pal.muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui_kit::icon_button(ui, Icon::Gear, "Configurações", self.show_settings, 34.0).clicked() {
+                            self.show_settings = !self.show_settings;
+                        }
+                        if ui_kit::icon_button(ui, Icon::Folder, "Abrir a pasta das capturas", false, 34.0).clicked() {
+                            let _ = std::fs::create_dir_all(&self.settings.folder);
+                            gallery::open_with_system(&self.settings.folder);
+                        }
+                        if self.recorder.is_some() {
+                            if ui_kit::action_button(ui, Icon::Stop, "Parar gravação", true).clicked() {
+                                self.stop_recording(ctx);
+                            }
+                        }
+                    });
+                });
+            });
+
+        egui::SidePanel::left("home-modes")
+            .resizable(false)
+            .exact_width(280.0)
+            .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(16, 16)).stroke(Stroke::new(1.0, pal.border)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let w = ui.available_width();
+                    let sec = |ui: &mut egui::Ui, t: &str| {
+                        ui.label(egui::RichText::new(t).size(11.0).strong().color(pal.muted));
+                    };
+                    sec(ui, "CAPTURAR IMAGEM");
+                    let delay = format!("Espera {} s e seleciona", self.settings.delay_secs);
+                    let tiles: [(Icon, &str, &str, CaptureMode); 6] = [
+                        (Icon::Region, "Área da tela", "Print Screen", CaptureMode::Region),
+                        (Icon::Screen, "Tela inteira", "Ctrl+Shift+Alt+Print Screen", CaptureMode::FullScreen),
+                        (Icon::Window, "Janela", "Alt+Print Screen (janela ativa)", CaptureMode::ActiveWindow),
+                        (Icon::LastRegion, "Última área", "Shift+Print Screen", CaptureMode::LastRegion),
+                        (Icon::Timer, "Com atraso", &delay, CaptureMode::Delayed),
+                        (Icon::Picker, "Conta-gotas", "Copia a cor de um ponto", CaptureMode::Color),
+                    ];
+                    for (icon, title, hint, mode) in tiles {
+                        if ui_kit::capture_tile(ui, icon, title, hint, w).clicked() {
+                            action = Some(mode);
+                        }
+                    }
+                    if ui.add(egui::Button::new(egui::RichText::new("Todas as telas juntas").size(13.0)).frame(false)).clicked() {
+                        action = Some(CaptureMode::AllScreens);
+                    }
+                    ui.add_space(10.0);
+                    sec(ui, "GRAVAR VÍDEO");
+                    if self.recorder.is_some() {
+                        if ui_kit::capture_tile(ui, Icon::Stop, "Parar gravação", "Ctrl+Print Screen", w).clicked() {
+                            action = Some(CaptureMode::Video);
+                        }
+                    } else {
+                        if ui_kit::capture_tile(ui, Icon::Video, "Vídeo da tela", "Ctrl+Print Screen", w).clicked() {
+                            action = Some(CaptureMode::Video);
+                        }
+                        if ui_kit::capture_tile(ui, Icon::Region, "Vídeo de uma área", "Ctrl+Shift+Print Screen", w).clicked() {
+                            action = Some(CaptureMode::VideoRegion);
+                        }
+                    }
+                    if self.ffmpeg.is_none() {
+                        ui.label(egui::RichText::new("Precisa do FFmpeg (veja Configurações).").size(12.0).color(pal.muted));
+                    }
+                });
+            });
+
+        // details bar for the selected capture
+        let selected = self.gallery.selected.clone().and_then(|p| self.gallery.items.iter().find(|i| i.path == p).cloned());
+        if let Some(item) = &selected {
+            egui::TopBottomPanel::bottom("home-details")
+                .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(20, 10)).stroke(Stroke::new(1.0, pal.border)))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(egui::RichText::new(item.name()).strong());
+                            let dims = item.dims.map(|(w, h)| format!("{w} × {h} px  ·  ")).unwrap_or_default();
+                            ui.label(egui::RichText::new(format!("{dims}{}  ·  {}", gallery::human_bytes(item.bytes), gallery::human_age(item.modified))).size(12.0).color(pal.muted));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui_kit::icon_button(ui, Icon::Trash, "Excluir", false, 34.0).clicked() {
+                                self.request_delete(item.path.clone());
+                            }
+                            if ui_kit::action_button(ui, Icon::Folder, "Mostrar na pasta", false).clicked() && !self.gallery.demo {
+                                gallery::reveal_in_explorer(&item.path);
+                            }
+                            if item.kind == ItemKind::Image {
+                                if ui_kit::action_button(ui, Icon::Copy, "Copiar", false).clicked() && !self.gallery.demo {
+                                    let p = item.path.clone();
+                                    self.copy_item(&p);
+                                }
+                                if ui_kit::action_button(ui, Icon::Edit, "Editar", true).clicked() {
+                                    let p = item.path.clone();
+                                    self.open_item(&p);
+                                }
+                            } else if ui_kit::action_button(ui, Icon::Play, "Reproduzir", true).clicked() && !self.gallery.demo {
+                                gallery::open_with_system(&item.path);
+                            }
+                        });
+                    });
+                });
+        }
+
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(24, 18))).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Capturas recentes").size(18.0).strong());
+                ui.label(egui::RichText::new(format!("{}", self.gallery.items.len())).size(13.0).color(pal.muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let folder = if self.gallery.demo { "Imagens\\Capturo".to_string() } else { self.settings.folder.display().to_string() };
+                    ui.label(egui::RichText::new(folder).size(12.0).color(pal.muted));
+                });
+            });
+            ui.add_space(8.0);
+            if self.gallery.items.is_empty() {
+                empty_state(ui, &pal);
+                return;
+            }
+            let items = self.gallery.items.clone();
+            for it in items.iter().take(400) {
+                self.gallery.request_thumb(ctx, it);
+            }
+            let card_w = 196.0;
+            let card_h = 172.0;
+            let gap = 14.0;
+            let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
+            let mut open: Option<PathBuf> = None;
+            let mut menu_action: Option<(u8, PathBuf)> = None;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for row in items.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for it in row {
+                            let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                            let sel = self.gallery.selected.as_ref() == Some(&it.path);
+                            let hovered = resp.hovered();
+                            let p = ui.painter();
+                            p.rect(rect, CornerRadius::same(12), pal.card, Stroke::new(if sel { 2.0 } else { 1.0 }, if sel { ACCENT } else if hovered { ACCENT.gamma_multiply(0.5) } else { pal.border }), StrokeKind::Inside);
+                            let thumb_area = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(card_w - 16.0, 122.0));
+                            p.rect_filled(thumb_area, CornerRadius::same(8), pal.canvas);
+                            if let Some(t) = self.gallery.thumbs.get(&it.path) {
+                                let s = t.size_vec2();
+                                let k = (thumb_area.width() / s.x).min(thumb_area.height() / s.y);
+                                let r = Rect::from_center_size(thumb_area.center(), s * k);
+                                p.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                            } else if it.kind == ItemKind::Video {
+                                ui_kit::draw_icon(p, Rect::from_center_size(thumb_area.center(), vec2(34.0, 34.0)), Icon::Video, pal.muted);
+                            }
+                            if it.kind == ItemKind::Video {
+                                let c = thumb_area.center();
+                                p.circle_filled(c, 18.0, Color32::from_black_alpha(150));
+                                ui_kit::draw_icon(p, Rect::from_center_size(c + vec2(2.0, 0.0), vec2(16.0, 16.0)), Icon::Play, Color32::WHITE);
+                            }
+                            let name = it.name();
+                            let short = if name.chars().count() > 24 { format!("{}…", name.chars().take(23).collect::<String>()) } else { name };
+                            p.text(pos2(rect.min.x + 12.0, thumb_area.max.y + 14.0), Align2::LEFT_CENTER, short, egui::FontId::proportional(13.0), pal.text);
+                            let sub = if it.kind == ItemKind::Video { format!("Vídeo · {}", gallery::human_age(it.modified)) } else { gallery::human_age(it.modified) };
+                            p.text(pos2(rect.min.x + 12.0, thumb_area.max.y + 31.0), Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), pal.muted);
+                            if resp.clicked() {
+                                self.gallery.selected = Some(it.path.clone());
+                            }
+                            if resp.double_clicked() {
+                                open = Some(it.path.clone());
+                            }
+                            resp.context_menu(|ui| {
+                                if it.kind == ItemKind::Image {
+                                    if ui.button("Editar").clicked() {
+                                        menu_action = Some((0, it.path.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button("Copiar imagem").clicked() {
+                                        menu_action = Some((1, it.path.clone()));
+                                        ui.close();
+                                    }
+                                } else if ui.button("Reproduzir").clicked() {
+                                    menu_action = Some((0, it.path.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Mostrar na pasta").clicked() {
+                                    menu_action = Some((2, it.path.clone()));
+                                    ui.close();
+                                }
+                                if ui.button(egui::RichText::new("Excluir").color(DANGER)).clicked() {
+                                    menu_action = Some((3, it.path.clone()));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(gap - 8.0);
+                }
+            });
+            if let Some(p) = open {
+                self.open_item(&p);
+            }
+            if let Some((a, p)) = menu_action {
+                if self.gallery.demo {
+                    return;
+                }
+                match a {
+                    0 => self.open_item(&p),
+                    1 => self.copy_item(&p),
+                    2 => gallery::reveal_in_explorer(&p),
+                    _ => self.request_delete(p),
+                }
+            }
+        });
+
+        if let Some(m) = action {
+            self.start_capture(ctx, m);
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &Context) {
+        if !self.show_settings {
+            return;
+        }
+        let pal = ui_kit::palette(self.settings.dark_mode);
+        let mut open = true;
+        let mut changed = false;
+        let mut retry_hotkeys = false;
+        let mut open_import = false;
+        let mut autostart: Option<bool> = None;
+        egui::Window::new("Configurações")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                    let s = &mut self.settings;
+                    heading(ui, &pal, "Arquivos");
+                    ui.horizontal(|ui| {
+                        ui.label("Pasta:");
+                        ui.label(egui::RichText::new(s.folder.display().to_string()).color(pal.muted));
+                    });
+                    if ui.button("Escolher outra pasta…").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().set_directory(&s.folder).pick_folder() {
+                            s.folder = dir;
+                            changed = true;
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Formato:");
+                        changed |= ui.selectable_value(&mut s.file_ext, "png".to_string(), "PNG").changed();
+                        changed |= ui.selectable_value(&mut s.file_ext, "jpg".to_string(), "JPEG").changed();
+                    });
+                    if s.file_ext == "jpg" {
+                        changed |= ui.add(egui::Slider::new(&mut s.jpeg_quality, 40..=100).text("qualidade JPEG")).changed();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Nome do arquivo:");
+                        changed |= ui.selectable_value(&mut s.filename_type, FilenameType::Date, "Data e hora").changed();
+                        changed |= ui.selectable_value(&mut s.filename_type, FilenameType::Number, "Numerado").changed();
+                    });
+                    if s.filename_type == FilenameType::Number {
+                        ui.horizontal(|ui| {
+                            ui.label("Modelo:");
+                            changed |= ui.text_edit_singleline(&mut s.filename_pattern).changed();
+                        });
+                        ui.label(egui::RichText::new("{num} vira 001, 002, …").size(12.0).color(pal.muted));
+                    }
+
+                    heading(ui, &pal, "Depois de capturar");
+                    ui.horizontal(|ui| {
+                        changed |= ui.selectable_value(&mut s.after_capture, AfterCapture::Gallery, "Mostrar na galeria").changed();
+                        changed |= ui.selectable_value(&mut s.after_capture, AfterCapture::Editor, "Abrir no editor").changed();
+                        changed |= ui.selectable_value(&mut s.after_capture, AfterCapture::Nothing, "Nada").changed();
+                    });
+                    changed |= ui.checkbox(&mut s.copy_to_clipboard, "Copiar a imagem para a área de transferência").changed();
+
+                    heading(ui, &pal, "Seleção de área");
+                    changed |= ui.checkbox(&mut s.magnifier, "Mostrar a lupa").changed();
+                    changed |= ui.checkbox(&mut s.magnifier_grid, "Grade de pixels na lupa").changed();
+                    changed |= ui.add(egui::Slider::new(&mut s.delay_secs, 1..=30).text("segundos de atraso")).changed();
+
+                    heading(ui, &pal, "Vídeo");
+                    changed |= ui.add(egui::Slider::new(&mut s.video_fps, 5..=60).text("quadros por segundo")).changed();
+                    changed |= ui.checkbox(&mut s.video_mouse, "Gravar o cursor do mouse").changed();
+                    match &self.ffmpeg {
+                        Some(p) => {
+                            ui.label(egui::RichText::new(format!("FFmpeg: {}", p.display())).size(12.0).color(pal.muted));
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("FFmpeg não encontrado — a gravação de vídeo precisa dele.").size(12.0).color(DANGER));
+                        }
+                    }
+                    if ui.button("Escolher o ffmpeg.exe…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("ffmpeg", &["exe"]).pick_file() {
+                            s.ffmpeg_path = f.display().to_string();
+                            self.ffmpeg = video::find_ffmpeg(&s.ffmpeg_path);
+                            changed = true;
+                        }
+                    }
+
+                    heading(ui, &pal, "Atalhos de teclado");
+                    if let Some(err) = &self.hotkey_error {
+                        ui.label(egui::RichText::new(format!("Atalhos indisponíveis: {err}")).color(DANGER).size(12.0));
+                    }
+                    let bindings: Vec<(String, String, Option<bool>)> = match &self.hotkeys {
+                        Some(h) => h.bindings.iter().map(|b| (b.label.to_string(), b.keys.to_string(), Some(b.ok))).collect(),
+                        None => crate::hotkeys::default_bindings().iter().map(|b| (b.0.to_string(), b.1.to_string(), None)).collect(),
+                    };
+                    egui::Grid::new("hk").num_columns(3).spacing(vec2(14.0, 6.0)).show(ui, |ui| {
+                        for (label, keys, ok) in bindings {
+                            ui.label(label);
+                            ui.label(egui::RichText::new(keys).monospace().size(12.0));
+                            match ok {
+                                Some(true) => ui.label(egui::RichText::new("ativo").size(12.0).color(Color32::from_rgb(34, 150, 80))),
+                                Some(false) => ui.label(egui::RichText::new("em uso por outro programa").size(12.0).color(DANGER)),
+                                None => ui.label(egui::RichText::new("desligado").size(12.0).color(pal.muted)),
+                            };
+                            ui.end_row();
+                        }
+                    });
+                    let any_failed = self.hotkeys.as_ref().map(|h| h.bindings.iter().any(|b| !b.ok)).unwrap_or(false);
+                    if any_failed {
+                        ui.label(egui::RichText::new("Se o Screenpresso estiver aberto, ele fica com as teclas Print Screen. Feche-o (inclusive na bandeja) e clique abaixo.").size(12.0).color(pal.muted));
+                        if ui.button("Tentar ativar os atalhos de novo").clicked() {
+                            retry_hotkeys = true;
+                        }
+                    }
+                    changed |= ui.checkbox(&mut s.hotkeys_enabled, "Usar atalhos globais (vale ao reabrir o programa)").changed();
+
+                    heading(ui, &pal, "Bandeja do Windows");
+                    changed |= ui.checkbox(&mut s.close_to_tray, "Ao fechar a janela, continuar rodando na bandeja (perto do relógio)").changed();
+                    if ui.checkbox(&mut s.start_with_windows, "Iniciar com o Windows (já na bandeja)").changed() {
+                        changed = true;
+                        autostart = Some(s.start_with_windows);
+                    }
+
+                    heading(ui, &pal, "Screenpresso");
+                    ui.label(egui::RichText::new("Traga as capturas e vídeos do Screenpresso para o Capturo, para poder desinstalá-lo.").size(12.5).color(pal.muted));
+                    if ui_kit::action_button(ui, Icon::Folder, "Importar do Screenpresso…", false).clicked() {
+                        open_import = true;
+                    }
+
+                    heading(ui, &pal, "Geral");
+                    changed |= ui.checkbox(&mut s.confirm_delete, "Confirmar antes de excluir").changed();
+                    changed |= ui.checkbox(&mut s.use_recycle_bin, "Mandar para a Lixeira ao excluir").changed();
+                    ui.horizontal(|ui| {
+                        ui.label("Tema:");
+                        changed |= ui.selectable_value(&mut s.theme, Theme::Light, "Claro").changed();
+                        changed |= ui.selectable_value(&mut s.theme, Theme::Dark, "Escuro").changed();
+                        changed |= ui.selectable_value(&mut s.theme, Theme::System, "Seguir o Windows").changed();
+                    });
+                    if changed {
+                        s.dark_mode = s.theme.is_dark();
+                    }
+                });
+            });
+        if let Some(on) = autostart {
+            tray::set_autostart(on);
+        }
+        if open_import {
+            self.import_ui = Some(ImportUi::new());
+        }
+        if retry_hotkeys {
+            self.hotkeys = None; // drop the old manager first
+            match Hotkeys::register(ctx) {
+                Ok(h) => {
+                    let ok = h.bindings.iter().filter(|b| b.ok).count();
+                    let total = h.bindings.len();
+                    self.hotkeys = Some(h);
+                    self.hotkey_error = None;
+                    self.toast(format!("{ok} de {total} atalhos ativos"));
+                }
+                Err(e) => self.hotkey_error = Some(e),
+            }
+        }
+        if changed && self.shot.is_none() {
+            self.settings.save();
+            self.gallery.invalidate();
+        }
+        self.show_settings = open;
+    }
+
+    fn import_window(&mut self, ctx: &Context) {
+        let Some(mut st) = self.import_ui.take() else { return };
+        let pal = ui_kit::palette(self.settings.dark_mode);
+        let mut open = true;
+        let mut start = false;
+        let mut pick = false;
+        let capturo_folder = self.settings.folder.clone();
+        egui::Window::new("Importar do Screenpresso")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(500.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                if let Some(p) = &st.progress {
+                    let total = p.total.load(Ordering::SeqCst).max(1);
+                    let done = p.done.load(Ordering::SeqCst);
+                    if p.finished.load(Ordering::SeqCst) {
+                        let errs = p.errors.lock().unwrap();
+                        let mut msg = format!(
+                            "Pronto: {} arquivo(s) copiado(s) ({}), {} já estavam lá.",
+                            p.copied.load(Ordering::SeqCst),
+                            gallery::human_bytes(p.bytes.load(Ordering::SeqCst)),
+                            p.skipped.load(Ordering::SeqCst)
+                        );
+                        if !errs.is_empty() {
+                            msg.push_str(&format!(" {} não puderam ser copiados (ex.: {}).", errs.len(), errs[0]));
+                        }
+                        st.done = Some(msg);
+                    } else {
+                        ui.label(format!("Copiando {done} de {total}…"));
+                        ui.add(egui::ProgressBar::new(done as f32 / total as f32).show_percentage());
+                        return;
+                    }
+                }
+                if let Some(msg) = &st.done {
+                    ui.label(egui::RichText::new(msg).strong());
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Agora você já pode desinstalar o Screenpresso. Feche-o antes (inclusive o ícone na bandeja) para que as teclas Print Screen fiquem com o Capturo.").color(pal.muted));
+                    return;
+                }
+                let Some(found) = &st.found else {
+                    ui.label("Não encontrei a pasta de capturas do Screenpresso neste computador.");
+                    if ui.button("Escolher a pasta das capturas…").clicked() {
+                        pick = true;
+                    }
+                    return;
+                };
+                ui.label(egui::RichText::new("Pasta de capturas do Screenpresso").size(12.0).color(pal.muted));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(found.folder.display().to_string()).strong());
+                    if ui.small_button("Outra…").clicked() {
+                        pick = true;
+                    }
+                });
+                ui.label(format!("{} imagens e {} vídeos  ·  {}", found.images, found.videos, gallery::human_bytes(found.bytes)));
+                ui.add_space(8.0);
+                ui.radio_value(&mut st.mode, ImportMode::UseFolder, "Usar essa mesma pasta no Capturo (nada é copiado, nada ocupa espaço a mais)");
+                let free = import::free_space(&capturo_folder);
+                let copy_label = format!(
+                    "Copiar tudo para a pasta do Capturo ({}{})",
+                    capturo_folder.display(),
+                    free.map(|f| format!(", {} livres", gallery::human_bytes(f))).unwrap_or_default()
+                );
+                ui.radio_value(&mut st.mode, ImportMode::Copy, copy_label);
+                let no_room = st.mode == ImportMode::Copy && free.map(|f| f < found.bytes + 200 * 1024 * 1024).unwrap_or(false);
+                if no_room {
+                    ui.label(egui::RichText::new("Não há espaço suficiente nesse disco. Use a mesma pasta, ou escolha outra pasta do Capturo nas Configurações.").color(DANGER).size(12.0));
+                }
+                ui.add_space(4.0);
+                if found.settings_file.is_some() {
+                    ui.checkbox(&mut st.with_settings, "Trazer também a última área capturada e a opção de gravar o cursor");
+                }
+                ui.label(egui::RichText::new("Os arquivos .presso (versões editáveis do Screenpresso) não são usados; as imagens em si vêm todas.").size(12.0).color(pal.muted));
+                ui.add_space(8.0);
+                ui.add_enabled_ui(!no_room && !found.files.is_empty(), |ui| {
+                    if ui_kit::action_button(ui, Icon::Save, "Importar", true).clicked() {
+                        start = true;
+                    }
+                });
+            });
+        if pick {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                st.found = Some(import::scan_picked(dir));
+            }
+        }
+        if start {
+            if let Some(found) = &st.found {
+                if st.with_settings {
+                    import::apply_settings(found, &mut self.settings);
+                }
+                match st.mode {
+                    ImportMode::UseFolder => {
+                        self.settings.folder = found.folder.clone();
+                        st.done = Some(format!("Pronto: o Capturo agora usa a pasta {} ({} imagens e {} vídeos).", found.folder.display(), found.images, found.videos));
+                    }
+                    ImportMode::Copy => {
+                        st.progress = Some(import::copy_all(found.files.clone(), self.settings.folder.clone(), ctx.clone()));
+                    }
+                }
+                self.settings.save();
+                self.gallery.invalidate();
+            }
+        }
+        if st.progress.as_ref().map(|p| p.finished.load(Ordering::SeqCst)).unwrap_or(false) {
+            self.gallery.invalidate();
+        }
+        // stays open while copying, even if closed with the X
+        let copying = st.progress.as_ref().map(|p| !p.finished.load(Ordering::SeqCst)).unwrap_or(false);
+        if open || copying {
+            self.import_ui = Some(st);
+        }
+    }
+
+    fn modals(&mut self, ctx: &Context) {
+        if let Some(list) = self.window_picker.clone() {
+            let pal = ui_kit::palette(self.settings.dark_mode);
+            let mut open = true;
+            let mut chosen = None;
+            egui::Window::new("Capturar uma janela")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(440.0)
+                .anchor(Align2::CENTER_CENTER, Vec2Zero::zero())
+                .show(ctx, |ui| {
+                    if list.is_empty() {
+                        ui.label("Nenhuma janela aberta foi encontrada.");
+                    }
+                    egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                        for w in &list {
+                            let text = format!("{}   ", w.title);
+                            let resp = ui.add_sized(vec2(ui.available_width(), 40.0), egui::Button::new(egui::RichText::new(text)).wrap_mode(egui::TextWrapMode::Truncate));
+                            if resp.clicked() {
+                                chosen = Some(w.id);
+                            }
+                            ui.label(egui::RichText::new(format!("{}  ·  {} × {}", w.app, w.rect.w, w.rect.h)).size(11.5).color(pal.muted));
+                        }
+                    });
+                });
+            if let Some(id) = chosen {
+                self.window_picker = None;
+                self.start_capture(ctx, CaptureMode::Window(id));
+            } else if !open {
+                self.window_picker = None;
+            }
+        }
+        if let Some(path) = self.confirm_delete.clone() {
+            let mut decision = None;
+            egui::Window::new("Excluir captura?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2Zero::zero())
+                .show(ctx, |ui| {
+                    ui.label(path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("Excluir").color(Color32::WHITE)).fill(DANGER)).clicked() {
+                            decision = Some(true);
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            match decision {
+                Some(true) => {
+                    self.confirm_delete = None;
+                    self.delete_item(&path);
+                }
+                Some(false) => self.confirm_delete = None,
+                None => {}
+            }
+        }
+    }
+
+    fn draw_toasts(&mut self, ctx: &Context) {
+        self.toasts.retain(|(_, t)| t.elapsed().as_secs_f32() < 3.2);
+        if self.toasts.is_empty() {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let mut y = screen.max.y - 74.0;
+        for (i, (msg, _)) in self.toasts.iter().enumerate().rev() {
+            egui::Area::new(egui::Id::new(("toast", i)))
+                .fixed_pos(pos2(screen.center().x, y))
+                .pivot(Align2::CENTER_BOTTOM)
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new().fill(Color32::from_rgb(32, 35, 42)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+                        ui.label(egui::RichText::new(msg).color(Color32::WHITE));
+                    });
+                });
+            y -= 48.0;
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
+    fn handle_screenshot(&mut self, ctx: &Context) {
+        let Some(st) = &mut self.shot else { return };
+        st.frames += 1;
+        ctx.request_repaint();
+        if st.frames >= 120 && !st.requested {
+            st.requested = true;
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        let shot = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = shot {
+            let [w, h] = img.size;
+            let mut buf = Vec::with_capacity(w * h * 4);
+            for p in &img.pixels {
+                buf.extend_from_slice(&p.to_srgba_unmultiplied());
+            }
+            if let Some(out) = RgbaImage::from_raw(w as u32, h as u32, buf) {
+                if let Some(dir) = st.path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(e) = out.save(&st.path) {
+                    eprintln!("screenshot: {e}");
+                }
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if st.frames > 600 {
+            eprintln!("screenshot: no image after 600 frames");
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+}
+
+/// A made-up "window" picture for the demo editor.
+fn demo_picture() -> RgbaImage {
+    let (w, h) = (1100u32, 640u32);
+    RgbaImage::from_fn(w, h, |x, y| {
+        let t = x as f32 / w as f32;
+        let mut c = [(235.0 - 30.0 * t) as u8, (240.0 - 10.0 * t) as u8, 250, 255];
+        if y < 44 {
+            c = [250, 250, 252, 255];
+        }
+        let card = |x0: u32, y0: u32, x1: u32, y1: u32| x >= x0 && x < x1 && y >= y0 && y < y1;
+        if card(60, 90, 520, 560) || card(580, 90, 1040, 300) || card(580, 340, 1040, 560) {
+            c = [255, 255, 255, 255];
+        }
+        for (i, len) in [380u32, 300, 340, 220, 360, 260].iter().enumerate() {
+            let yy = 130 + i as u32 * 34;
+            if card(90, yy, 90 + len, yy + 12) {
+                c = [200, 206, 216, 255];
+            }
+        }
+        if card(90, 470, 260, 520) {
+            c = [47, 111, 235, 255];
+        }
+        if card(610, 130, 1000, 145) || card(610, 170, 900, 185) || card(610, 380, 980, 395) || card(610, 420, 860, 435) {
+            c = [214, 219, 228, 255];
+        }
+        image::Rgba(c)
+    })
+}
+
+struct Vec2Zero;
+impl Vec2Zero {
+    fn zero() -> egui::Vec2 {
+        egui::Vec2::ZERO
+    }
+}
+
+fn heading(ui: &mut egui::Ui, pal: &ui_kit::Palette, t: &str) {
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(t).size(15.0).strong());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, pal.border);
+}
+
+fn empty_state(ui: &mut egui::Ui, pal: &ui_kit::Palette) {
+    ui.add_space(60.0);
+    ui.vertical_centered(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(84.0, 84.0), Sense::hover());
+        ui.painter().rect_filled(r, CornerRadius::same(22), ACCENT.gamma_multiply(0.12));
+        ui_kit::draw_icon(ui.painter(), r.shrink(22.0), Icon::Region, ACCENT);
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new("Nenhuma captura ainda").size(18.0).strong());
+        ui.label(egui::RichText::new("Pressione Print Screen em qualquer lugar, ou escolha um modo à esquerda.").color(pal.muted));
+        ui.label(egui::RichText::new("Você também pode arrastar imagens para cá.").color(pal.muted));
+    });
+}
+
+fn show_countdown(ctx: &Context, secs: u32) {
+    let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
+    let _ = ppp;
+    ctx.show_viewport_immediate(
+        egui::ViewportId::from_hash_of("capturo-countdown"),
+        egui::ViewportBuilder::default()
+            .with_title("Capturo — contagem")
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_position(pos2(40.0, 40.0))
+            .with_inner_size(vec2(120.0, 120.0)),
+        |ctx, _| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                let r = ui.max_rect();
+                ui.painter().circle_filled(r.center(), 54.0, Color32::from_rgba_unmultiplied(28, 30, 36, 230));
+                ui.painter().circle_stroke(r.center(), 54.0, Stroke::new(3.0, ACCENT));
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, secs.to_string(), egui::FontId::proportional(50.0), Color32::WHITE);
+            });
+        },
+    );
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // "Seguir o Windows" re-reads Windows' choice every couple of seconds
+        if self.theme_checked.elapsed() > Duration::from_secs(2) || self.applied_dark.is_none() {
+            self.theme_checked = Instant::now();
+            self.settings.dark_mode = self.settings.theme.is_dark();
+            if self.settings.theme == Theme::System {
+                ctx.request_repaint_after(Duration::from_secs(2));
+            }
+        }
+        if self.applied_dark != Some(self.settings.dark_mode) {
+            ui_kit::apply_theme(ctx, self.settings.dark_mode);
+            self.applied_dark = Some(self.settings.dark_mode);
+        }
+        self.handle_screenshot(ctx);
+
+        if self.hide_after_frames > 0 {
+            self.hide_after_frames -= 1;
+            tray::hide_main();
+            if self.hide_after_frames > 0 {
+                ctx.request_repaint();
+            }
+        }
+
+        // brought out of the tray, off screen, by a hotkey or the tray menu: remember where
+        // the window belongs so it comes back there (or goes back to the tray) afterwards
+        if tray::take_woke_offscreen() {
+            self.from_tray = true;
+            let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
+            self.saved_pos = Some(tray::home().map(|(x, y)| pos2(x as f32 / ppp, y as f32 / ppp)).unwrap_or(pos2(120.0, 80.0)));
+        }
+
+        // closing the window keeps Capturo in the tray, like the original
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            if self.tray_rx.is_some() && self.settings.close_to_tray {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                tray::hide_main();
+                if !self.settings.tray_hint_shown {
+                    self.settings.tray_hint_shown = true;
+                    self.settings.save();
+                    tray::balloon("O Capturo continua aberto", "Ele fica aqui na bandeja e o Print Screen continua funcionando. Para sair, clique com o botão direito no ícone > Sair.");
+                }
+            } else {
+                tray::remove();
+            }
+        }
+
+        if let Some(rx) = &self.tray_rx {
+            let events: Vec<TrayEvent> = rx.try_iter().collect();
+            for ev in events {
+                match ev {
+                    TrayEvent::Open => {
+                        self.from_tray = false;
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                    TrayEvent::Capture(m) => self.start_capture(ctx, m),
+                    TrayEvent::Settings => {
+                        self.show_settings = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                    TrayEvent::Quit => self.quit(ctx),
+                }
+            }
+        }
+
+        if let Some(h) = &self.hotkeys {
+            for a in h.poll() {
+                match a {
+                    HotAction::Capture(m) => self.start_capture(ctx, m),
+                    HotAction::ShowGallery => {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                }
+            }
+        }
+
+        // a capture asked for from the tray that ended up needing the window (a message,
+        // the window list...): show it instead of leaving it off screen
+        if self.from_tray && matches!(self.flow, Flow::Idle) && self.overlay.is_none() && self.recorder.is_none() && !tray::is_hidden() {
+            self.restore_main(ctx);
+        }
+
+        self.gallery.refresh(&self.settings.folder);
+        self.gallery.poll(ctx);
+        self.import_dropped(ctx);
+        self.run_flow(ctx);
+        self.run_overlay(ctx);
+        self.recording_bar(ctx);
+
+        if let Some(ed) = &mut self.editor {
+            let events = ed.ui(ctx, &self.settings);
+            for e in events {
+                match e {
+                    EditorEvent::Close => {
+                        self.editor = None;
+                        self.gallery.invalidate();
+                    }
+                    EditorEvent::Saved(p) => {
+                        self.gallery.invalidate();
+                        if p.starts_with(&self.settings.folder) {
+                            self.gallery.selected = Some(p);
+                        }
+                    }
+                    EditorEvent::Toast(t) => self.toast(t),
+                }
+            }
+            if self.editor.is_none() {
+                ctx.request_repaint();
+            }
+        } else {
+            self.home(ctx);
+        }
+        self.settings_window(ctx);
+        self.import_window(ctx);
+        self.modals(ctx);
+        self.draw_toasts(ctx);
+        let _ = Rect::NOTHING;
+    }
+}

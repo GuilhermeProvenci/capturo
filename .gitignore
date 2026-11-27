@@ -1,0 +1,12 @@
+# build output
+/target/
+/dist/
+/shots/
+*.log
+
+# this computer's build setup (crates kept on another drive)
+/.cargo/
+
+# study notes about the original program (kept local)
+/MECHANICS.md
+/mechanics.json
