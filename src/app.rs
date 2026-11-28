@@ -12,6 +12,7 @@ use crate::ui_kit::{self, Icon, ACCENT, DANGER};
 use crate::video::{self, Recorder};
 use crate::import;
 use crate::tray::{self, TrayEvent};
+use crate::updater;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -145,6 +146,11 @@ impl App {
                 if start_hidden {
                     tray::mark_hidden();
                 }
+                // started again by the installer after an automatic update
+                if std::env::args().any(|a| a == "--updated") {
+                    tray::balloon("Capturo atualizado", &format!("Agora na versão {}.", updater::CURRENT));
+                }
+                updater::start(settings.auto_update);
                 Some(rx)
             } else {
                 None
@@ -216,6 +222,10 @@ impl App {
         self.quitting = true;
         if self.recorder.is_some() {
             self.stop_recording(ctx);
+        }
+        // a downloaded update is installed on the way out (Capturo is not started again)
+        if self.settings.auto_update {
+            updater::install(false, false);
         }
         tray::remove();
         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -871,6 +881,8 @@ impl App {
         let mut keys_changed = false;
         let mut open_import = false;
         let mut autostart: Option<bool> = None;
+        let mut check_update = false;
+        let mut install_update = false;
         egui::Window::new("Configurações")
             .open(&mut open)
             .collapsible(false)
@@ -1029,8 +1041,57 @@ impl App {
                     if changed {
                         s.dark_mode = s.theme.is_dark();
                     }
+
+                    heading(ui, &pal, "Atualizações");
+                    ui.label(egui::RichText::new(format!("Versão instalada: {}", updater::CURRENT)).size(12.5).color(pal.muted));
+                    if ui.checkbox(&mut s.auto_update, "Atualizar automaticamente (novas versões do GitHub)").changed() {
+                        changed = true;
+                        updater::set_auto(s.auto_update);
+                    }
+                    let status = updater::status();
+                    let (text, color) = match &status {
+                        updater::Status::Idle => (String::new(), pal.muted),
+                        updater::Status::NotInstalled => ("Este Capturo não foi instalado pelo instalador, então não se atualiza.".into(), pal.muted),
+                        updater::Status::Checking => ("Procurando…".into(), pal.muted),
+                        updater::Status::UpToDate => ("Você já tem a versão mais nova.".into(), Color32::from_rgb(34, 150, 80)),
+                        updater::Status::Downloading(v) => (format!("Baixando a versão {v}…"), pal.muted),
+                        updater::Status::Ready(v) => (format!("Versão {v} pronta para instalar."), ACCENT),
+                        updater::Status::Failed(e) => (format!("Não deu para atualizar: {e}"), DANGER),
+                    };
+                    if !text.is_empty() {
+                        ui.label(egui::RichText::new(text).size(12.0).color(color));
+                    }
+                    let working = matches!(status, updater::Status::Checking | updater::Status::Downloading(_));
+                    ui.horizontal(|ui| {
+                        if !matches!(status, updater::Status::NotInstalled)
+                            && ui.add_enabled(!working, egui::Button::new("Procurar atualização agora")).clicked()
+                        {
+                            check_update = true;
+                        }
+                        if matches!(status, updater::Status::Ready(_)) && ui.button("Instalar e reiniciar o Capturo").clicked() {
+                            install_update = true;
+                        }
+                    });
+                    if working {
+                        ui.ctx().request_repaint_after(Duration::from_millis(400));
+                    }
                 });
             });
+        if check_update {
+            updater::check_now();
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
+        if install_update {
+            if self.recorder.is_some() {
+                self.stop_recording(ctx);
+            }
+            if updater::install(true, false) {
+                self.settings.save();
+                tray::remove();
+                std::process::exit(0);
+            }
+            self.toast("Não foi possível iniciar o instalador.");
+        }
         if let Some(on) = autostart {
             tray::set_autostart(on);
         }
@@ -1439,7 +1500,23 @@ impl eframe::App for App {
                     tray::balloon("O Capturo continua aberto", "Ele fica aqui na bandeja e os atalhos de teclado continuam funcionando. Para sair, clique com o botão direito no ícone > Sair.");
                 }
             } else {
+                if self.settings.auto_update {
+                    updater::install(false, false);
+                }
                 tray::remove();
+            }
+        }
+
+        // an update is installed only while nothing the person is doing would be cut short
+        let busy = self.editor.is_some()
+            || self.recorder.is_some()
+            || self.overlay.is_some()
+            || !matches!(self.flow, Flow::Idle)
+            || self.import_ui.as_ref().map(|i| i.progress.is_some() && i.done.is_none()).unwrap_or(false);
+        updater::set_busy(busy);
+        if let Some(v) = updater::take_announce() {
+            if !tray::is_hidden() {
+                self.toast(format!("Versão {v} baixada: ela é instalada quando o Capturo for para a bandeja."));
             }
         }
 

@@ -16,6 +16,7 @@ mod settings;
 mod shortcuts;
 mod ui_kit;
 mod video;
+mod updater;
 
 use std::path::PathBuf;
 

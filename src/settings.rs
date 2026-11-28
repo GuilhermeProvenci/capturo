@@ -87,6 +87,8 @@ pub struct Settings {
     /// Keyboard shortcuts the user changed (action id -> "Ctrl+Shift+PrintScreen", "" for
     /// none); the others keep their defaults (shortcuts.rs).
     pub shortcuts: BTreeMap<String, String>,
+    /// Looks for new versions in the GitHub releases and installs them (updater.rs).
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -115,6 +117,7 @@ impl Default for Settings {
             start_with_windows: false,
             tray_hint_shown: false,
             shortcuts: BTreeMap::new(),
+            auto_update: true,
         }
     }
 }

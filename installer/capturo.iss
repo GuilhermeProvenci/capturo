@@ -97,11 +97,15 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExe}"; Parameters: "--set-theme {code:ThemeArg}"; Flags: runhidden waituntilterminated; StatusMsg: "{cm:ApplyingTheme}"
-Filename: "{app}\{#AppExe}"; Parameters: "--set-autostart on"; Flags: runhidden waituntilterminated; Tasks: autostart
-Filename: "{app}\{#AppExe}"; Parameters: "--set-autostart off"; Flags: runhidden waituntilterminated; Tasks: not autostart
-Filename: "winget.exe"; Parameters: "install --id Gyan.FFmpeg -e --silent --accept-package-agreements --accept-source-agreements"; Flags: runhidden waituntilterminated skipifdoesntexist; Tasks: ffmpeg; StatusMsg: "{cm:InstallingFFmpeg}"
+; an automatic update (Capturo runs this Setup with /UPDATE, silent) keeps the theme, the
+; "start with Windows" choice and FFmpeg as the person left them in Capturo itself
+Filename: "{app}\{#AppExe}"; Parameters: "--set-theme {code:ThemeArg}"; Flags: runhidden waituntilterminated; StatusMsg: "{cm:ApplyingTheme}"; Check: not IsUpdate
+Filename: "{app}\{#AppExe}"; Parameters: "--set-autostart on"; Flags: runhidden waituntilterminated; Tasks: autostart; Check: not IsUpdate
+Filename: "{app}\{#AppExe}"; Parameters: "--set-autostart off"; Flags: runhidden waituntilterminated; Tasks: not autostart; Check: not IsUpdate
+Filename: "winget.exe"; Parameters: "install --id Gyan.FFmpeg -e --silent --accept-package-agreements --accept-source-agreements"; Flags: runhidden waituntilterminated skipifdoesntexist; Tasks: ffmpeg; StatusMsg: "{cm:InstallingFFmpeg}"; Check: not IsUpdate
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; /RELAUNCH (with /TRAY: in the notification area): Capturo again after the update
+Filename: "{app}\{#AppExe}"; Parameters: "{code:RelaunchArgs}"; Flags: nowait; Check: HasParam('/RELAUNCH')
 
 [UninstallRun]
 Filename: "{app}\{#AppExe}"; Parameters: "--set-autostart off"; Flags: runhidden waituntilterminated; RunOnceId: "CapturoAutostartOff"
@@ -113,6 +117,30 @@ Type: filesandordirs; Name: "{userappdata}\Capturo"
 [Code]
 var
   ThemePage: TInputOptionWizardPage;
+
+{ True when Setup was started with this switch (any case), e.g. /UPDATE. }
+function HasParam(Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Name) = 0 then
+      Result := True;
+end;
+
+{ Started by Capturo's automatic update. }
+function IsUpdate: Boolean;
+begin
+  Result := HasParam('/UPDATE');
+end;
+
+function RelaunchArgs(Param: String): String;
+begin
+  Result := '--updated';
+  if HasParam('/TRAY') then
+    Result := Result + ' --tray';
+end;
 
 { Preselects the theme already saved by an earlier Capturo, if any. }
 function SavedThemeIndex: Integer;
