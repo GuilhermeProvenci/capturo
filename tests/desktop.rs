@@ -716,7 +716,7 @@ fn editor_de_video_corta_recorta_e_exporta() {
 #[test]
 #[ignore = "usa o teclado, o mouse e a tela do Windows (e o FFmpeg)"]
 fn video_mostra_a_area_para_ajustar_e_so_grava_depois_de_confirmar() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, WDA_NONE};
     let app = Capturo::start_with("video", true, |s| {
         s["shortcuts"]["record_video_region"] = "Ctrl+Alt+F10".into();
         s["video_system_audio"] = false.into();
@@ -742,7 +742,9 @@ fn video_mostra_a_area_para_ajustar_e_so_grava_depois_de_confirmar() {
     std::thread::sleep(Duration::from_millis(300));
     let mut affinity = 0u32;
     unsafe { GetWindowDisplayAffinity(bar, &mut affinity) };
-    assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE, "a barra de gravação deveria ficar fora do vídeo");
+    // embaixo da área ela já fica fora do vídeo; excluída das capturas, sumiria também do
+    // acesso remoto (AnyDesk, RustDesk...), e de lá não daria para parar a gravação
+    assert_eq!(affinity, WDA_NONE, "a barra embaixo da área deveria aparecer para o acesso remoto");
     std::thread::sleep(Duration::from_millis(1500));
     record_keys(); // o mesmo atalho para
     let video = wait("o vídeo ser salvo", Duration::from_secs(10), || app.captures().into_iter().find(|p| p.extension().map(|e| e == "mp4").unwrap_or(false)));

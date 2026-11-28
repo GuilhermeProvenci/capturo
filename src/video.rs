@@ -143,8 +143,7 @@ impl Recorder {
         let w = (rect.w / 2 * 2).max(2);
         let h = (rect.h / 2 * 2).max(2);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let work = std::env::temp_dir().join(format!("capturo-gravacao-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&work).map_err(|e| format!("Não foi possível criar a pasta temporária: {e}"))?;
+        let work = work_dir(&out, &format!("capturo-gravacao-{}-{stamp}", std::process::id()))?;
         let mut rec = Recorder {
             ffmpeg: ffmpeg.to_path_buf(),
             fps,
@@ -283,8 +282,9 @@ impl Recorder {
             return Ok(self.path.clone());
         }
         // each piece of sound loses what it recorded before its video began, then the pieces
-        // of each source are joined
-        let mut joined: Vec<PathBuf> = Vec::new();
+        // of each source are joined; a single piece goes in as it is, from that point on (no
+        // copy of a file that has ~330 MB for 15 minutes)
+        let mut joined: Vec<(PathBuf, f64)> = Vec::new();
         for (name, pick) in [("sistema", 0), ("microfone", 1)] {
             let parts: Vec<(PathBuf, u64)> = self
                 .pieces
@@ -296,19 +296,27 @@ impl Recorder {
                     Some((wav, skip))
                 })
                 .collect();
+            if let [(wav, skip)] = parts.as_slice() {
+                joined.push((wav.clone(), *skip as f64 / audio::RATE as f64));
+                continue;
+            }
             if parts.is_empty() {
                 continue;
             }
             let out = self.work.join(format!("{name}.wav"));
             audio::join(&parts, &out).map_err(|e| format!("Não foi possível juntar o som: {e}"))?;
-            joined.push(out);
+            joined.push((out, 0.0));
         }
         let list = self.work.join("partes.txt");
         let text: String = self.pieces.iter().map(|p| format!("file '{}'\n", p.video.display().to_string().replace('\'', "'\\''"))).collect();
         std::fs::write(&list, text).map_err(|e| format!("Não foi possível juntar o vídeo: {e}"))?;
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"]).arg(&list);
-        for wav in &joined {
+        for (wav, from) in &joined {
+            // seeking in PCM is exact to the sample
+            if *from > 0.0 {
+                cmd.args(["-ss", &format!("{from:.6}")]);
+            }
             cmd.arg("-i").arg(wav);
         }
         cmd.args(["-map", "0:v", "-c:v", "copy"]);
@@ -359,6 +367,24 @@ fn move_file(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The folder for a recording's pieces: hidden next to the final file (the pieces become it
+/// with a rename, not a copy between drives, and a long recording does not fill the system
+/// drive's %TEMP%), else in %TEMP%.
+fn work_dir(out: &Path, name: &str) -> Result<PathBuf, String> {
+    if let Some(dir) = out.parent().map(|p| p.join(format!(".{name}"))) {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            #[cfg(windows)]
+            {
+                let _ = quiet(Command::new("attrib").arg("+h").arg(&dir)).status();
+            }
+            return Ok(dir);
+        }
+    }
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Não foi possível criar a pasta temporária: {e}"))?;
+    Ok(dir)
+}
+
 /// Length of a media file in seconds, read from what `ffmpeg -i` prints.
 pub fn duration_secs(ffmpeg: &Path, file: &Path) -> Option<f64> {
     let mut cmd = Command::new(ffmpeg);
@@ -407,6 +433,50 @@ mod tests {
         let text = "Input #0, mov,mp4 from 'a.mp4':\n  Duration: 00:01:03.58, start: 0.000000, bitrate: 216 kb/s\n";
         assert_eq!(super::parse_duration(text), Some(63.58));
         assert_eq!(super::parse_duration("nothing"), None);
+    }
+
+    /// One piece with the computer's sound: the WAV goes in as it is, from where the video began
+    /// (no copy), and the result has both, as long as the video.
+    #[test]
+    fn puts_one_piece_and_its_sound_together() {
+        use std::process::Command;
+        let Some(ff) = super::find_ffmpeg("") else {
+            eprintln!("FFmpeg não encontrado: teste pulado");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("capturo-montar-{}", std::process::id()));
+        let out = dir.join("final.mp4");
+        let _ = std::fs::create_dir_all(&dir);
+        let work = super::work_dir(&out, "pecas").unwrap();
+        assert_eq!(work, dir.join(".pecas"), "as peças ficam ao lado do arquivo final");
+        let video = work.join("video-000.mp4");
+        let made = Command::new(&ff).args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=24:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p"]).arg(&video).status().unwrap();
+        assert!(made.success());
+        // 0.5 s of sound before the video began, then 2 s
+        let wav = work.join("sistema-000.wav");
+        let mut w = crate::audio::WavWriter::create(&wav).unwrap();
+        w.silence(crate::audio::RATE as u64 * 5 / 2).unwrap();
+        let frames = w.finish().unwrap();
+        let rec = super::Recorder {
+            ffmpeg: ff.clone(),
+            fps: 24,
+            mouse: false,
+            path: out.clone(),
+            rect: crate::capture::IRect { x: 0, y: 0, w: 160, h: 120 },
+            sound: super::Sound { system: true, mic: false },
+            warning: None,
+            work: work.clone(),
+            current: None,
+            pieces: vec![super::Piece { video, system: Some((wav, frames)), mic: None }],
+            recorded: std::time::Duration::ZERO,
+        };
+        assert_eq!(rec.stop().unwrap(), out);
+        let text = String::from_utf8_lossy(&Command::new(&ff).args(["-hide_banner", "-i"]).arg(&out).output().unwrap().stderr).to_string();
+        let d = super::parse_duration(&text).unwrap();
+        assert!((d - 2.0).abs() < 0.1, "duração {d}: {text}");
+        assert!(text.contains("Audio: aac"), "{text}");
+        assert!(!work.exists(), "a pasta das peças some no fim");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
