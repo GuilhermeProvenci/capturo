@@ -2,6 +2,7 @@
 //! settings constructors).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,6 +84,9 @@ pub struct Settings {
     pub close_to_tray: bool,
     pub start_with_windows: bool,
     pub tray_hint_shown: bool,
+    /// Keyboard shortcuts the user changed (action id -> "Ctrl+Shift+PrintScreen", "" for
+    /// none); the others keep their defaults (shortcuts.rs).
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -110,6 +114,7 @@ impl Default for Settings {
             close_to_tray: true,
             start_with_windows: false,
             tray_hint_shown: false,
+            shortcuts: BTreeMap::new(),
         }
     }
 }

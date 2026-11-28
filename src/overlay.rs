@@ -3,6 +3,7 @@
 //! the selection size and a short help line.
 
 use crate::capture::{Desktop, IRect};
+use crate::shortcuts::Combo;
 use crate::ui_kit::ACCENT;
 use egui::{pos2, vec2, Align2, Color32, Context, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, TextureHandle, TextureOptions, ViewportBuilder, ViewportId};
 
@@ -29,13 +30,16 @@ pub struct Overlay {
     magnifier: bool,
     grid: bool,
     ppp: f32,
+    cancel: Combo,
+    full: Combo,
 }
 
 const LINES: Color32 = Color32::from_rgb(128, 128, 128); // screenshotLinesColor = Gray
 
 impl Overlay {
-    pub fn new(mode: OverlayMode, desktop: Desktop, magnifier: bool, grid: bool, ppp: f32) -> Overlay {
-        Overlay { mode, desktop, tex: None, drag_start: None, magnifier, grid, ppp: ppp.max(0.5) }
+    /// `cancel` / `full`: the keys that cancel and that take the whole screen.
+    pub fn new(mode: OverlayMode, desktop: Desktop, magnifier: bool, grid: bool, ppp: f32, cancel: Combo, full: Combo) -> Overlay {
+        Overlay { mode, desktop, tex: None, drag_start: None, magnifier, grid, ppp: ppp.max(0.5), cancel, full }
     }
 
     pub fn show(&mut self, ctx: &Context) -> OverlayResult {
@@ -69,14 +73,13 @@ impl Overlay {
         let to_img = |p: Pos2| pos2(((p.x - screen.min.x) * scale).clamp(0.0, img_w - 1.0), ((p.y - screen.min.y) * scale).clamp(0.0, img_h - 1.0));
         let to_scr = |p: Pos2| pos2(screen.min.x + p.x / scale, screen.min.y + p.y / scale);
 
-        let (hover, pressed, down, released, esc, enter, right, close) = ctx.input(|i| {
+        let (esc, enter) = (self.cancel.pressed(ctx), self.full.pressed(ctx));
+        let (hover, pressed, down, released, right, close) = ctx.input(|i| {
             (
                 i.pointer.hover_pos(),
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
                 i.pointer.primary_released(),
-                i.key_pressed(egui::Key::Escape),
-                i.key_pressed(egui::Key::Enter),
                 i.pointer.secondary_clicked(),
                 i.viewport().close_requested(),
             )
@@ -176,14 +179,16 @@ impl Overlay {
                 }
             }
 
+            let key = |c: &Combo| if c.is_set() { c.label() } else { "—".into() };
+            let (esc, enter) = (key(&self.cancel), key(&self.full));
             let help = match self.mode {
-                OverlayMode::Color => "Clique para copiar a cor   ·   Esc para cancelar",
-                OverlayMode::VideoRegion => "Arraste para escolher a área do vídeo   ·   Clique numa janela   ·   Enter: tela inteira   ·   Esc: cancelar",
-                OverlayMode::Region => "Arraste para selecionar   ·   Clique numa janela para capturá-la   ·   Enter: tela inteira   ·   Esc: cancelar",
+                OverlayMode::Color => format!("Clique para copiar a cor   ·   {esc} para cancelar"),
+                OverlayMode::VideoRegion => format!("Arraste para escolher a área do vídeo   ·   Clique numa janela   ·   {enter}: tela inteira   ·   {esc}: cancelar"),
+                OverlayMode::Region => format!("Arraste para selecionar   ·   Clique numa janela para capturá-la   ·   {enter}: tela inteira   ·   {esc}: cancelar"),
             };
             let top = self.desktop.monitor_at((img_w / 2.0) as i32, 1);
             let _ = top;
-            pill(p, pos2(screen.center().x, screen.min.y + 28.0), Align2::CENTER_TOP, help);
+            pill(p, pos2(screen.center().x, screen.min.y + 28.0), Align2::CENTER_TOP, &help);
         });
         ctx.request_repaint();
         result

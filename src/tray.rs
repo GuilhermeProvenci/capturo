@@ -35,6 +35,26 @@ pub const OFFSCREEN: i32 = -30000;
 
 static WOKE_OFFSCREEN: AtomicBool = AtomicBool::new(false);
 
+/// The shortcut shown next to each menu item (action id -> "Ctrl + Print Screen").
+static MENU_KEYS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+
+/// Called with the user's shortcuts at start and whenever they change.
+pub fn set_menu_keys(keys: Vec<(&'static str, String)>) {
+    *MENU_KEYS.lock().unwrap() = keys;
+}
+
+fn menu_key(id: &str) -> Option<String> {
+    MENU_KEYS.lock().unwrap().iter().find(|(i, _)| *i == id).map(|(_, k)| k.clone())
+}
+
+/// "Capturar área" and its shortcut, as a menu item text.
+fn menu_text(label: &str, id: &str) -> String {
+    match menu_key(id) {
+        Some(k) => format!("{label}\t{k}"),
+        None => label.to_string(),
+    }
+}
+
 /// True once after the window was brought out of the tray, off screen, to run a capture.
 pub fn take_woke_offscreen() -> bool {
     WOKE_OFFSCREEN.swap(false, Ordering::SeqCst)
@@ -111,7 +131,11 @@ mod win {
         d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         d.uCallbackMessage = WM_TRAY;
         d.hIcon = ICON.load(Ordering::SeqCst) as _;
-        copy_into(&mut d.szTip, "Capturo — Print Screen para capturar");
+        let tip = match super::menu_key("capture_region") {
+            Some(k) => format!("Capturo — {k} para capturar"),
+            None => "Capturo".to_string(),
+        };
+        copy_into(&mut d.szTip, &tip);
         unsafe { Shell_NotifyIconW(NIM_ADD, &d) };
     }
 
@@ -158,18 +182,18 @@ mod win {
             };
             item(ID_OPEN, "Abrir o Capturo");
             AppendMenuW(m, MF_SEPARATOR, 0, null_mut());
-            item(ID_REGION, "Capturar área\tPrint Screen");
-            item(ID_SCREEN, "Capturar tela inteira");
-            item(ID_WINDOW, "Capturar janela");
-            item(ID_LAST, "Capturar a última área\tShift+Print Screen");
-            item(ID_DELAY, "Capturar com atraso");
-            item(ID_COLOR, "Conta-gotas");
+            item(ID_REGION, &super::menu_text("Capturar área", "capture_region"));
+            item(ID_SCREEN, &super::menu_text("Capturar tela inteira", "capture_full"));
+            item(ID_WINDOW, &super::menu_text("Capturar janela", "capture_window"));
+            item(ID_LAST, &super::menu_text("Capturar a última área", "capture_last"));
+            item(ID_DELAY, &super::menu_text("Capturar com atraso", "capture_delayed"));
+            item(ID_COLOR, &super::menu_text("Conta-gotas", "color_picker"));
             AppendMenuW(m, MF_SEPARATOR, 0, null_mut());
             if recording {
-                item(ID_VIDEO, "Parar a gravação\tCtrl+Print Screen");
+                item(ID_VIDEO, &super::menu_text("Parar a gravação", "record_video"));
             } else {
-                item(ID_VIDEO, "Gravar vídeo da tela\tCtrl+Print Screen");
-                item(ID_VIDEO_REGION, "Gravar vídeo de uma área");
+                item(ID_VIDEO, &super::menu_text("Gravar vídeo da tela", "record_video"));
+                item(ID_VIDEO_REGION, &super::menu_text("Gravar vídeo de uma área", "record_video_region"));
             }
             AppendMenuW(m, MF_SEPARATOR, 0, null_mut());
             item(ID_SETTINGS, "Configurações…");

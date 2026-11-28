@@ -12,6 +12,7 @@ mod overlay;
 mod tray;
 mod render;
 mod settings;
+mod shortcuts;
 mod ui_kit;
 mod video;
 

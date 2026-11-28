@@ -7,6 +7,7 @@ use crate::gallery::{self, Gallery, ItemKind};
 use crate::hotkeys::{HotAction, Hotkeys};
 use crate::overlay::{Overlay, OverlayMode, OverlayResult};
 use crate::settings::{AfterCapture, FilenameType, Settings, Theme};
+use crate::shortcuts::{self, Combo, Group};
 use crate::ui_kit::{self, Icon, ACCENT, DANGER};
 use crate::video::{self, Recorder};
 use crate::import;
@@ -118,13 +119,14 @@ impl App {
             let _ = std::fs::create_dir_all(&settings.folder);
         }
         let (hotkeys, hotkey_error) = if settings.hotkeys_enabled {
-            match Hotkeys::register(ctx) {
+            match Hotkeys::register(ctx, &settings.shortcuts) {
                 Ok(h) => (Some(h), None),
                 Err(e) => (None, Some(e)),
             }
         } else {
             (None, None)
         };
+        tray::set_menu_keys(menu_keys(&settings));
         let ffmpeg = video::find_ffmpeg(&settings.ffmpeg_path);
         *gallery.ffmpeg.lock().unwrap() = ffmpeg.clone();
         // the notification-area icon (not in check/screenshot runs)
@@ -166,7 +168,8 @@ impl App {
             hotkey_error,
             font,
             toasts: Vec::new(),
-            show_settings: false,
+            // `--demo-settings` (with --screenshot) opens the settings window
+            show_settings: screenshot.is_some() && std::env::args().any(|a| a == "--demo-settings"),
             window_picker: None,
             confirm_delete: None,
             saved_pos: None,
@@ -361,7 +364,8 @@ impl App {
 
     fn open_overlay(&mut self, ctx: &Context, mode: OverlayMode, desktop: Desktop) {
         let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
-        self.overlay = Some(Overlay::new(mode, desktop, self.settings.magnifier, self.settings.magnifier_grid, ppp));
+        let k = |id: &str| crate::shortcuts::combo(&self.settings.shortcuts, id);
+        self.overlay = Some(Overlay::new(mode, desktop, self.settings.magnifier, self.settings.magnifier_grid, ppp, k("selection_cancel"), k("selection_full")));
     }
 
     fn run_overlay(&mut self, ctx: &Context) {
@@ -642,17 +646,28 @@ impl App {
                         ui.label(egui::RichText::new(t).size(11.0).strong().color(pal.muted));
                     };
                     sec(ui, "CAPTURAR IMAGEM");
+                    // the tile's hint: its global shortcut (when there is one), else a description
+                    let keys = global_keys(&self.settings);
+                    let key = |id: &str| keys.iter().find(|(i, _)| *i == id).map(|(_, k)| k.replace(" + ", "+"));
+                    let hint = |id: &str, text: &str| match key(id) {
+                        Some(k) if text.is_empty() => k,
+                        Some(k) => format!("{k} ({text})"),
+                        None if text.is_empty() => "sem atalho".to_string(),
+                        None => text.to_string(),
+                    };
                     let delay = format!("Espera {} s e seleciona", self.settings.delay_secs);
-                    let tiles: [(Icon, &str, &str, CaptureMode); 6] = [
-                        (Icon::Region, "Área da tela", "Print Screen", CaptureMode::Region),
-                        (Icon::Screen, "Tela inteira", "Ctrl+Shift+Alt+Print Screen", CaptureMode::FullScreen),
-                        (Icon::Window, "Janela", "Alt+Print Screen (janela ativa)", CaptureMode::ActiveWindow),
-                        (Icon::LastRegion, "Última área", "Shift+Print Screen", CaptureMode::LastRegion),
-                        (Icon::Timer, "Com atraso", &delay, CaptureMode::Delayed),
-                        (Icon::Picker, "Conta-gotas", "Copia a cor de um ponto", CaptureMode::Color),
+                    let tiles: [(Icon, &str, String, CaptureMode); 6] = [
+                        (Icon::Region, "Área da tela", hint("capture_region", ""), CaptureMode::Region),
+                        (Icon::Screen, "Tela inteira", hint("capture_full", ""), CaptureMode::FullScreen),
+                        (Icon::Window, "Janela", hint("capture_window", "janela ativa"), CaptureMode::ActiveWindow),
+                        (Icon::LastRegion, "Última área", hint("capture_last", ""), CaptureMode::LastRegion),
+                        (Icon::Timer, "Com atraso", key("capture_delayed").unwrap_or(delay), CaptureMode::Delayed),
+                        (Icon::Picker, "Conta-gotas", key("color_picker").unwrap_or_else(|| "Copia a cor de um ponto".into()), CaptureMode::Color),
                     ];
+                    let video = hint("record_video", "");
+                    let video_region = hint("record_video_region", "");
                     for (icon, title, hint, mode) in tiles {
-                        if ui_kit::capture_tile(ui, icon, title, hint, w).clicked() {
+                        if ui_kit::capture_tile(ui, icon, title, &hint, w).clicked() {
                             action = Some(mode);
                         }
                     }
@@ -662,14 +677,14 @@ impl App {
                     ui.add_space(10.0);
                     sec(ui, "GRAVAR VÍDEO");
                     if self.recorder.is_some() {
-                        if ui_kit::capture_tile(ui, Icon::Stop, "Parar gravação", "Ctrl+Print Screen", w).clicked() {
+                        if ui_kit::capture_tile(ui, Icon::Stop, "Parar gravação", &video, w).clicked() {
                             action = Some(CaptureMode::Video);
                         }
                     } else {
-                        if ui_kit::capture_tile(ui, Icon::Video, "Vídeo da tela", "Ctrl+Print Screen", w).clicked() {
+                        if ui_kit::capture_tile(ui, Icon::Video, "Vídeo da tela", &video, w).clicked() {
                             action = Some(CaptureMode::Video);
                         }
-                        if ui_kit::capture_tile(ui, Icon::Region, "Vídeo de uma área", "Ctrl+Shift+Print Screen", w).clicked() {
+                        if ui_kit::capture_tile(ui, Icon::Region, "Vídeo de uma área", &video_region, w).clicked() {
                             action = Some(CaptureMode::VideoRegion);
                         }
                     }
@@ -727,7 +742,7 @@ impl App {
             });
             ui.add_space(8.0);
             if self.gallery.items.is_empty() {
-                empty_state(ui, &pal);
+                empty_state(ui, &pal, &self.settings);
                 return;
             }
             let items = self.gallery.items.clone();
@@ -833,6 +848,8 @@ impl App {
         let mut open = true;
         let mut changed = false;
         let mut retry_hotkeys = false;
+        // a global shortcut (or the on/off switch) changed: register them again
+        let mut keys_changed = false;
         let mut open_import = false;
         let mut autostart: Option<bool> = None;
         egui::Window::new("Configurações")
@@ -912,22 +929,45 @@ impl App {
                     if let Some(err) = &self.hotkey_error {
                         ui.label(egui::RichText::new(format!("Atalhos indisponíveis: {err}")).color(DANGER).size(12.0));
                     }
-                    let bindings: Vec<(String, String, Option<bool>)> = match &self.hotkeys {
-                        Some(h) => h.bindings.iter().map(|b| (b.label.to_string(), b.keys.to_string(), Some(b.ok))).collect(),
-                        None => crate::hotkeys::default_bindings().iter().map(|b| (b.0.to_string(), b.1.to_string(), None)).collect(),
-                    };
-                    egui::Grid::new("hk").num_columns(3).spacing(vec2(14.0, 6.0)).show(ui, |ui| {
-                        for (label, keys, ok) in bindings {
-                            ui.label(label);
-                            ui.label(egui::RichText::new(keys).monospace().size(12.0));
-                            match ok {
-                                Some(true) => ui.label(egui::RichText::new("ativo").size(12.0).color(Color32::from_rgb(34, 150, 80))),
-                                Some(false) => ui.label(egui::RichText::new("em uso por outro programa").size(12.0).color(DANGER)),
-                                None => ui.label(egui::RichText::new("desligado").size(12.0).color(pal.muted)),
-                            };
-                            ui.end_row();
-                        }
-                    });
+                    ui.label(
+                        egui::RichText::new("Ligue Ctrl, Shift, Alt ou Win e escolha a tecla. Os globais funcionam em qualquer programa, mesmo com o Capturo na bandeja.")
+                            .size(12.0)
+                            .color(pal.muted),
+                    );
+                    for group in Group::ALL {
+                        let global = group == Group::Global;
+                        egui::CollapsingHeader::new(group.title()).id_salt(("hk-group", group.title())).default_open(global).show(ui, |ui| {
+                            egui::Grid::new(("hk", group.title())).num_columns(3).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+                                for a in shortcuts::ACTIONS.iter().filter(|a| a.group == group) {
+                                    ui.label(a.label);
+                                    let before = shortcuts::combo(&s.shortcuts, a.id);
+                                    let mut c = before;
+                                    ui.horizontal(|ui| combo_editor(ui, &mut c, global, a.id));
+                                    if c != before {
+                                        shortcuts::set(&mut s.shortcuts, a.id, c);
+                                        changed = true;
+                                        keys_changed |= global;
+                                    }
+                                    let green = Color32::from_rgb(34, 150, 80);
+                                    let (text, color) = if let Some(other) = shortcuts::conflict(&s.shortcuts, a.id) {
+                                        (format!("igual a \u{201c}{}\u{201d}", other.label), DANGER)
+                                    } else if !c.is_set() {
+                                        ("sem atalho".to_string(), pal.muted)
+                                    } else if !global {
+                                        (String::new(), pal.muted)
+                                    } else {
+                                        match &self.hotkeys {
+                                            Some(h) if h.failed(a.id) => ("em uso por outro programa".to_string(), DANGER),
+                                            Some(_) => ("ativo".to_string(), green),
+                                            None => ("desligado".to_string(), pal.muted),
+                                        }
+                                    };
+                                    ui.label(egui::RichText::new(text).size(12.0).color(color));
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    }
                     let any_failed = self.hotkeys.as_ref().map(|h| h.bindings.iter().any(|b| !b.ok)).unwrap_or(false);
                     if any_failed {
                         ui.label(egui::RichText::new("Se o Screenpresso estiver aberto, ele fica com as teclas Print Screen. Feche-o (inclusive na bandeja) e clique abaixo.").size(12.0).color(pal.muted));
@@ -935,7 +975,15 @@ impl App {
                             retry_hotkeys = true;
                         }
                     }
-                    changed |= ui.checkbox(&mut s.hotkeys_enabled, "Usar atalhos globais (vale ao reabrir o programa)").changed();
+                    if !s.shortcuts.is_empty() && ui.button("Voltar aos atalhos padrão").clicked() {
+                        s.shortcuts.clear();
+                        changed = true;
+                        keys_changed = true;
+                    }
+                    if ui.checkbox(&mut s.hotkeys_enabled, "Usar atalhos globais").changed() {
+                        changed = true;
+                        keys_changed = true;
+                    }
 
                     heading(ui, &pal, "Bandeja do Windows");
                     changed |= ui.checkbox(&mut s.close_to_tray, "Ao fechar a janela, continuar rodando na bandeja (perto do relógio)").changed();
@@ -970,17 +1018,22 @@ impl App {
         if open_import {
             self.import_ui = Some(ImportUi::new());
         }
-        if retry_hotkeys {
+        if retry_hotkeys || keys_changed {
             self.hotkeys = None; // drop the old manager first
-            match Hotkeys::register(ctx) {
-                Ok(h) => {
-                    let ok = h.bindings.iter().filter(|b| b.ok).count();
-                    let total = h.bindings.len();
-                    self.hotkeys = Some(h);
-                    self.hotkey_error = None;
-                    self.toast(format!("{ok} de {total} atalhos ativos"));
+            self.hotkey_error = None;
+            tray::set_menu_keys(menu_keys(&self.settings));
+            if self.settings.hotkeys_enabled && self.shot.is_none() {
+                match Hotkeys::register(ctx, &self.settings.shortcuts) {
+                    Ok(h) => {
+                        let ok = h.bindings.iter().filter(|b| b.ok).count();
+                        let total = h.bindings.len();
+                        self.hotkeys = Some(h);
+                        if retry_hotkeys || ok < total {
+                            self.toast(format!("{ok} de {total} atalhos ativos"));
+                        }
+                    }
+                    Err(e) => self.hotkey_error = Some(e),
                 }
-                Err(e) => self.hotkey_error = Some(e),
             }
         }
         if changed && self.shot.is_none() {
@@ -1269,7 +1322,7 @@ fn heading(ui: &mut egui::Ui, pal: &ui_kit::Palette, t: &str) {
     ui.painter().rect_filled(r, 0.0, pal.border);
 }
 
-fn empty_state(ui: &mut egui::Ui, pal: &ui_kit::Palette) {
+fn empty_state(ui: &mut egui::Ui, pal: &ui_kit::Palette, settings: &Settings) {
     ui.add_space(60.0);
     ui.vertical_centered(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(84.0, 84.0), Sense::hover());
@@ -1277,7 +1330,11 @@ fn empty_state(ui: &mut egui::Ui, pal: &ui_kit::Palette) {
         ui_kit::draw_icon(ui.painter(), r.shrink(22.0), Icon::Region, ACCENT);
         ui.add_space(12.0);
         ui.label(egui::RichText::new("Nenhuma captura ainda").size(18.0).strong());
-        ui.label(egui::RichText::new("Pressione Print Screen em qualquer lugar, ou escolha um modo à esquerda.").color(pal.muted));
+        let text = match global_keys(settings).into_iter().find(|(id, _)| *id == "capture_region") {
+            Some((_, k)) => format!("Pressione {k} em qualquer lugar, ou escolha um modo à esquerda."),
+            None => "Escolha um modo de captura à esquerda.".to_string(),
+        };
+        ui.label(egui::RichText::new(text).color(pal.muted));
         ui.label(egui::RichText::new("Você também pode arrastar imagens para cá.").color(pal.muted));
     });
 }
@@ -1351,7 +1408,7 @@ impl eframe::App for App {
                 if !self.settings.tray_hint_shown {
                     self.settings.tray_hint_shown = true;
                     self.settings.save();
-                    tray::balloon("O Capturo continua aberto", "Ele fica aqui na bandeja e o Print Screen continua funcionando. Para sair, clique com o botão direito no ícone > Sair.");
+                    tray::balloon("O Capturo continua aberto", "Ele fica aqui na bandeja e os atalhos de teclado continuam funcionando. Para sair, clique com o botão direito no ícone > Sair.");
                 }
             } else {
                 tray::remove();
@@ -1429,5 +1486,51 @@ impl eframe::App for App {
         self.modals(ctx);
         self.draw_toasts(ctx);
         let _ = Rect::NOTHING;
+    }
+}
+
+/// The global shortcuts in use, for the hints in the tray menu.
+fn menu_keys(settings: &Settings) -> Vec<(&'static str, String)> {
+    if !settings.hotkeys_enabled {
+        return Vec::new();
+    }
+    global_keys(settings)
+}
+
+/// The global shortcuts as configured (on or off), for the hints in the window.
+fn global_keys(settings: &Settings) -> Vec<(&'static str, String)> {
+    shortcuts::ACTIONS
+        .iter()
+        .filter(|a| a.group == Group::Global)
+        .map(|a| (a.id, shortcuts::combo(&settings.shortcuts, a.id)))
+        .filter(|(_, c)| c.is_set())
+        .map(|(id, c)| (id, c.label()))
+        .collect()
+}
+
+/// Ctrl / Shift / Alt / Win switches and the key list, for one shortcut in the settings.
+fn combo_editor(ui: &mut egui::Ui, c: &mut Combo, global: bool, id: &str) {
+    ui.spacing_mut().item_spacing.x = 3.0;
+    ui.add_enabled_ui(c.is_set(), |ui| {
+        ui.toggle_value(&mut c.ctrl, "Ctrl");
+        ui.toggle_value(&mut c.shift, "Shift");
+        ui.toggle_value(&mut c.alt, "Alt");
+        if global {
+            ui.toggle_value(&mut c.win, "Win");
+        }
+    });
+    let keys = shortcuts::keys();
+    let text = c.key.map(|i| keys[i].label.clone()).unwrap_or_else(|| "nenhuma".into());
+    egui::ComboBox::from_id_salt(("hk-key", id)).selected_text(text).width(110.0).height(320.0).show_ui(ui, |ui| {
+        ui.selectable_value(&mut c.key, None, "nenhuma");
+        for (i, k) in keys.iter().enumerate() {
+            // keys Windows hands to programs only as system-wide hotkeys
+            if global || k.egui.is_some() {
+                ui.selectable_value(&mut c.key, Some(i), k.label.as_str());
+            }
+        }
+    });
+    if !c.is_set() {
+        *c = Combo::default();
     }
 }

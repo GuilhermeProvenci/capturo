@@ -23,6 +23,10 @@
 
 ## Atalhos
 
+Todos os atalhos podem ser trocados em **Configurações → Atalhos de teclado**: os globais (que funcionam em qualquer programa), os da seleção de área e os do editor. Dá pra combinar Ctrl, Shift, Alt e Win com qualquer letra, número, F1–F24, Print Screen, Pause e outras teclas, ou deixar uma ação sem atalho. O botão **Voltar aos atalhos padrão** desfaz tudo.
+
+Os padrões:
+
 | Tecla | Ação |
 |---|---|
 | Print Screen | Capturar uma área |
@@ -33,7 +37,9 @@
 | Ctrl + Shift + Print Screen | Gravar vídeo de uma área |
 | Win + Print Screen | Abrir a galeria |
 
-No editor: `V` selecionar, `A` seta, `L` linha, `R` retângulo, `E` elipse, `T` texto, `N` numeração, `H` marca-texto, `B` desfocar, `P` caneta, `M` lupa, `C` recortar; `Ctrl+Z`/`Ctrl+Y`, `Ctrl+C`, `Ctrl+S`, `Delete`.
+Na seleção de área: `Enter` captura a tela inteira, `Esc` cancela.
+
+No editor: `V` selecionar, `A` seta, `L` linha, `R` retângulo, `E` elipse, `T` texto, `N` numeração, `H` marca-texto, `B` desfocar, `P` caneta, `M` lupa, `C` recortar; `Ctrl+Z`/`Ctrl+Y`, `Ctrl+C`, `Ctrl+S`, `Ctrl+0`, `Delete`, `Enter` (aplicar o recorte), `Esc`.
 
 ## Instalação
 
@@ -49,6 +55,17 @@ Precisa do [Rust](https://rustup.rs) (Windows, MSVC) e, para o instalador, do [I
 cargo build --release                      # target\release\capturo.exe
 .\installer\build-installer.ps1            # dist\Capturo-Setup-<versão>.exe
 ```
+
+### Release pelo GitHub Actions
+
+O workflow `.github/workflows/instalador.yml` compila, roda os testes e gera o instalador a cada push e pull request (o `.exe` fica nos artefatos da execução). Para publicar uma versão, suba o `version` do `Cargo.toml` e envie a tag correspondente:
+
+```powershell
+git tag v1.1.0
+git push origin v1.1.0
+```
+
+A release é criada com o `Capturo-Setup-<versão>.exe` anexado.
 
 O ícone é embutido no `.exe` pelo `rc.exe` do Windows SDK quando ele está instalado. As imagens de `assets/` são geradas pelo próprio programa: `capturo --write-assets assets`.
 

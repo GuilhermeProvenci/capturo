@@ -2,11 +2,12 @@
 
 use crate::render::{self, NumberStyle, Shape, ShapeKind, Style, Tool};
 use crate::settings::Settings;
+use crate::shortcuts;
 use crate::ui_kit::{self, icon_button, Icon, ACCENT, DANGER};
 use ab_glyph::FontArc;
-use egui::{pos2, vec2, Align2, Color32, Context, CornerRadius, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
+use egui::{pos2, vec2, Align2, Color32, Context, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
 use image::RgbaImage;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -54,6 +55,8 @@ pub struct Editor {
     resize_open: bool,
     resize_pct: u32,
     confirm_close: bool,
+    /// The user's shortcuts (a copy of settings.shortcuts), for the help texts.
+    keys: BTreeMap<String, String>,
 }
 
 const PALETTE: [Color32; 10] = [
@@ -142,6 +145,7 @@ impl Editor {
             resize_open: false,
             resize_pct: 100, // ResizeSettings percentage = 100
             confirm_close: false,
+            keys: BTreeMap::new(),
         }
     }
 
@@ -320,6 +324,9 @@ impl Editor {
     pub fn ui(&mut self, ctx: &Context, settings: &Settings) -> Vec<EditorEvent> {
         let mut events = Vec::new();
         let pal = ui_kit::palette(settings.dark_mode);
+        if self.keys != settings.shortcuts {
+            self.keys = settings.shortcuts.clone();
+        }
         self.shortcuts(ctx, settings, &mut events);
 
         if self.dirty {
@@ -337,7 +344,7 @@ impl Editor {
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(12, 8)).stroke(Stroke::new(1.0, pal.border)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if icon_button(ui, Icon::Back, "Voltar para a galeria (Esc)", false, 34.0).clicked() {
+                    if icon_button(ui, Icon::Back, &format!("Voltar para a galeria ({})", shortcuts::label(&settings.shortcuts, "cancel")), false, 34.0).clicked() {
                         self.request_close(&mut events);
                     }
                     ui.add_space(4.0);
@@ -349,10 +356,10 @@ impl Editor {
                     });
                     ui.add_space(16.0);
                     separator(ui, &pal);
-                    if icon_button(ui, Icon::Undo, "Desfazer (Ctrl+Z)", false, 34.0).clicked() {
+                    if icon_button(ui, Icon::Undo, &format!("Desfazer ({})", shortcuts::label(&settings.shortcuts, "undo")), false, 34.0).clicked() {
                         self.undo();
                     }
-                    if icon_button(ui, Icon::Redo, "Refazer (Ctrl+Y)", false, 34.0).clicked() {
+                    if icon_button(ui, Icon::Redo, &format!("Refazer ({})", shortcuts::label(&settings.shortcuts, "redo")), false, 34.0).clicked() {
                         self.redo();
                     }
                     separator(ui, &pal);
@@ -360,7 +367,7 @@ impl Editor {
                         self.zoom = Some((self.last_scale / 1.25).max(0.1));
                     }
                     let pct = format!("{:.0}%", self.last_scale * 100.0);
-                    if ui.add(egui::Button::new(egui::RichText::new(pct).size(13.0)).frame(false).min_size(vec2(52.0, 30.0))).on_hover_text("Tamanho real (Ctrl+0)").clicked() {
+                    if ui.add(egui::Button::new(egui::RichText::new(pct).size(13.0)).frame(false).min_size(vec2(52.0, 30.0))).on_hover_text(format!("Tamanho real ({})", shortcuts::label(&settings.shortcuts, "zoom_reset"))).clicked() {
                         self.zoom = Some(1.0);
                     }
                     if icon_button(ui, Icon::Plus, "Aumentar zoom", false, 34.0).clicked() {
@@ -377,13 +384,13 @@ impl Editor {
                         self.apply_frame();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::action_button(ui, Icon::Save, "Salvar", true).on_hover_text("Ctrl+S").clicked() {
+                        if ui_kit::action_button(ui, Icon::Save, "Salvar", true).on_hover_text(shortcuts::label(&settings.shortcuts, "save")).clicked() {
                             self.save(settings, &mut events);
                         }
                         if ui_kit::action_button(ui, Icon::Folder, "Salvar como…", false).clicked() {
                             self.save_as(settings, &mut events);
                         }
-                        if ui_kit::action_button(ui, Icon::Copy, "Copiar", false).on_hover_text("Copiar imagem (Ctrl+C)").clicked() {
+                        if ui_kit::action_button(ui, Icon::Copy, "Copiar", false).on_hover_text(format!("Copiar imagem ({})", shortcuts::label(&settings.shortcuts, "copy"))).clicked() {
                             match self.copy_to_clipboard() {
                                 Ok(()) => events.push(EditorEvent::Toast("Imagem copiada".into())),
                                 Err(e) => events.push(EditorEvent::Toast(format!("Não foi possível copiar: {e}"))),
@@ -407,7 +414,7 @@ impl Editor {
                         ui.painter().rect_filled(r, 0.0, pal.border);
                         ui.add_space(4.0);
                     }
-                    let tip = format!("{} ({})", t.label(), t.key());
+                    let tip = format!("{} ({})", t.label(), shortcuts::label(&settings.shortcuts, t.shortcut()));
                     if icon_button(ui, Icon::Tool(*t), &tip, self.tool == *t, 42.0).clicked() {
                         self.set_tool(*t);
                     }
@@ -544,44 +551,35 @@ impl Editor {
 
     fn shortcuts(&mut self, ctx: &Context, settings: &Settings, events: &mut Vec<EditorEvent>) {
         let typing = ctx.wants_keyboard_input() || self.editing.is_some();
-        let (cmd, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
-        let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
-        if cmd && pressed(Key::Z) && !typing {
-            if shift {
-                self.redo()
-            } else {
-                self.undo()
-            }
-        }
-        if cmd && pressed(Key::Y) && !typing {
-            self.redo();
-        }
-        if cmd && pressed(Key::S) {
+        let pressed = |id: &str| shortcuts::combo(&settings.shortcuts, id).pressed(ctx);
+        if pressed("save") {
             self.save(settings, events);
         }
-        if cmd && pressed(Key::Num0) {
-            self.zoom = Some(1.0);
-        }
-        // egui turns Ctrl+C into a Copy event
-        let copy = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
-        if copy && !typing {
-            if self.copy_to_clipboard().is_ok() {
-                events.push(EditorEvent::Toast("Imagem copiada".into()));
-            }
-        }
         if typing {
-            if pressed(Key::Escape) {
+            if pressed("cancel") {
                 self.commit_text();
             }
             return;
         }
-        if pressed(Key::Delete) || pressed(Key::Backspace) {
+        if pressed("undo") {
+            self.undo();
+        }
+        if pressed("redo") || pressed("redo_alt") {
+            self.redo();
+        }
+        if pressed("zoom_reset") {
+            self.zoom = Some(1.0);
+        }
+        if pressed("copy") && self.copy_to_clipboard().is_ok() {
+            events.push(EditorEvent::Toast("Imagem copiada".into()));
+        }
+        if pressed("delete") || pressed("delete_alt") {
             self.delete_selected();
         }
-        if pressed(Key::Enter) && self.crop.is_some() {
+        if pressed("apply_crop") && self.crop.is_some() {
             self.apply_crop();
         }
-        if pressed(Key::Escape) {
+        if pressed("cancel") {
             if self.crop.is_some() {
                 self.crop = None;
             } else if self.selected.is_some() {
@@ -590,25 +588,9 @@ impl Editor {
                 self.request_close(events);
             }
         }
-        if !cmd {
-            let keys = [
-                (Key::V, Tool::Select),
-                (Key::A, Tool::Arrow),
-                (Key::L, Tool::Line),
-                (Key::R, Tool::Rect),
-                (Key::E, Tool::Ellipse),
-                (Key::T, Tool::Text),
-                (Key::N, Tool::Number),
-                (Key::H, Tool::Highlight),
-                (Key::B, Tool::Blur),
-                (Key::P, Tool::Pen),
-                (Key::M, Tool::Magnifier),
-                (Key::C, Tool::Crop),
-            ];
-            for (k, t) in keys {
-                if pressed(k) {
-                    self.set_tool(t);
-                }
+        for t in Tool::ALL {
+            if pressed(t.shortcut()) {
+                self.set_tool(t);
             }
         }
     }
@@ -632,7 +614,7 @@ impl Editor {
             if let Some(r) = self.crop {
                 ui.label(format!("{} × {} px", r.width().round(), r.height().round()));
                 ui.horizontal(|ui| {
-                    if ui_kit::action_button(ui, Icon::Tool(Tool::Crop), "Recortar", true).on_hover_text("Enter").clicked() {
+                    if ui_kit::action_button(ui, Icon::Tool(Tool::Crop), "Recortar", true).on_hover_text(shortcuts::label(&self.keys, "apply_crop")).clicked() {
                         self.apply_crop();
                     }
                     if ui.button("Cancelar").clicked() {
@@ -773,12 +755,13 @@ impl Editor {
     fn shortcut_help(&self, ui: &mut egui::Ui, pal: &ui_kit::Palette) {
         ui.add_space(18.0);
         section(ui, pal, "Atalhos");
+        let k = |id: &str| shortcuts::label(&self.keys, id);
         let rows = [
-            ("Ctrl+Z / Ctrl+Y", "desfazer / refazer"),
-            ("Delete", "apagar a seleção"),
-            ("Shift", "linha reta / quadrado"),
-            ("Ctrl+C", "copiar a imagem"),
-            ("Ctrl+S", "salvar"),
+            (format!("{} / {}", k("undo"), k("redo")), "desfazer / refazer"),
+            (k("delete"), "apagar a seleção"),
+            ("Shift".to_string(), "linha reta / quadrado"),
+            (k("copy"), "copiar a imagem"),
+            (k("save"), "salvar"),
         ];
         for (k, v) in rows {
             ui.horizontal(|ui| {
