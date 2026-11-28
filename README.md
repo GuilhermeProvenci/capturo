@@ -56,6 +56,15 @@ cargo build --release                      # target\release\capturo.exe
 .\installer\build-installer.ps1            # dist\Capturo-Setup-<versão>.exe
 ```
 
+### Testes
+
+```powershell
+cargo test --release                                                  # testes rápidos
+cargo test --release --test desktop -- --ignored --test-threads=1     # testes de desktop
+```
+
+Os testes de desktop (`tests/desktop.rs`) abrem o `capturo.exe` de verdade, num perfil separado (variável `CAPTURO_PROFILE`), então rodam mesmo com o Capturo aberto. Eles apertam o atalho de captura com o programa na bandeja e com a janela aberta, conferem que a seleção abre na frente e recebe o teclado, que o `Esc` fecha sem deixar tela preta, que arrastar e `Enter` salvam a área certa, que a galeria aparece depois de capturar e que abrir o Capturo de novo mostra a janela já aberta. Usam o teclado e o mouse por uns 15 s: não mexa neles enquanto rodam. Quando um falha, o teste mostra o log do que o programa fez (`capturo.log` do perfil).
+
 ### Release pelo GitHub Actions
 
 O workflow `.github/workflows/instalador.yml` compila, roda os testes e gera o instalador a cada push e pull request (o `.exe` fica nos artefatos da execução). Para publicar uma versão, suba o `version` do `Cargo.toml` e envie a tag correspondente:

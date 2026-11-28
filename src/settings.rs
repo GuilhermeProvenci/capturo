@@ -129,8 +129,30 @@ pub fn default_folder() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("Capturo"))
 }
 
+/// `CAPTURO_PROFILE=<folder>`: a separate Capturo (its own settings file, single-instance
+/// lock and tray icon), so automated tests can run next to the one in use.
+pub fn profile() -> Option<PathBuf> {
+    std::env::var_os("CAPTURO_PROFILE").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Added to the names Windows sees (lock, tray window class): empty for the normal program.
+pub fn instance_suffix() -> String {
+    use std::hash::{Hash, Hasher};
+    match profile() {
+        Some(p) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            p.hash(&mut h);
+            format!("-{:016x}", h.finish())
+        }
+        None => String::new(),
+    }
+}
+
 fn settings_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("Capturo").join("settings.json"))
+    match profile() {
+        Some(p) => Some(p.join("settings.json")),
+        None => dirs::config_dir().map(|d| d.join("Capturo").join("settings.json")),
+    }
 }
 
 impl Settings {

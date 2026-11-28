@@ -32,6 +32,8 @@ pub struct Overlay {
     ppp: f32,
     cancel: Combo,
     full: Combo,
+    /// Frames spent asking Windows for the keyboard (see `frame`).
+    focus_frames: u32,
 }
 
 const LINES: Color32 = Color32::from_rgb(128, 128, 128); // screenshotLinesColor = Gray
@@ -39,7 +41,7 @@ const LINES: Color32 = Color32::from_rgb(128, 128, 128); // screenshotLinesColor
 impl Overlay {
     /// `cancel` / `full`: the keys that cancel and that take the whole screen.
     pub fn new(mode: OverlayMode, desktop: Desktop, magnifier: bool, grid: bool, ppp: f32, cancel: Combo, full: Combo) -> Overlay {
-        Overlay { mode, desktop, tex: None, drag_start: None, magnifier, grid, ppp: ppp.max(0.5), cancel, full }
+        Overlay { mode, desktop, tex: None, drag_start: None, magnifier, grid, ppp: ppp.max(0.5), cancel, full, focus_frames: 0 }
     }
 
     pub fn show(&mut self, ctx: &Context) -> OverlayResult {
@@ -73,10 +75,19 @@ impl Overlay {
         let to_img = |p: Pos2| pos2(((p.x - screen.min.x) * scale).clamp(0.0, img_w - 1.0), ((p.y - screen.min.y) * scale).clamp(0.0, img_h - 1.0));
         let to_scr = |p: Pos2| pos2(screen.min.x + p.x / scale, screen.min.y + p.y / scale);
 
+        // Opened by a hotkey while another program is in front, the selection shows up
+        // without the keyboard (Windows keeps it for the program in front), so Esc and Enter
+        // would go there. Ask for it during the first frames, until Windows gives it.
+        if self.focus_frames < 60 && ctx.input(|i| i.viewport().focused) != Some(true) {
+            self.focus_frames += 1;
+            crate::trace!("overlay asks for focus ({})", self.focus_frames);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         let (esc, enter) = (self.cancel.pressed(ctx), self.full.pressed(ctx));
-        let (hover, pressed, down, released, right, close) = ctx.input(|i| {
+        let (hover, origin, pressed, down, released, right, close) = ctx.input(|i| {
             (
                 i.pointer.hover_pos(),
+                i.pointer.press_origin(),
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
                 i.pointer.primary_released(),
@@ -108,7 +119,9 @@ impl Overlay {
         }
 
         if pressed {
-            if let Some(c) = cursor {
+            // where the button went down, not where the mouse is now: a quick drag has moved
+            // on by the time this frame runs
+            if let Some(c) = origin.map(to_img).or(cursor) {
                 if self.mode == OverlayMode::Color {
                     let px = self.desktop.image.get_pixel(c.x as u32, c.y as u32);
                     return OverlayResult::Color(Color32::from_rgb(px[0], px[1], px[2]));

@@ -76,6 +76,10 @@ pub struct App {
     import_ui: Option<ImportUi>,
     /// Started with --tray: frames left before hiding (eframe shows the window after its first frame).
     hide_after_frames: u32,
+    /// Going back to the tray after a capture: frames left before hiding the window. The
+    /// selection screen is a child of this window and closes only in a later frame; hidden
+    /// windows run no frames, so hiding at once leaves it frozen on screen (a black screen).
+    to_tray_after_frames: u32,
     theme_checked: Instant,
 }
 
@@ -181,6 +185,7 @@ impl App {
             quitting: false,
             import_ui: None,
             hide_after_frames: if start_hidden { 3 } else { 0 },
+            to_tray_after_frames: 0,
             theme_checked: Instant::now(),
         }
     }
@@ -196,10 +201,12 @@ impl App {
 
     /// Back to how things were before the capture: in the tray, or the window in its place.
     fn back(&mut self, ctx: &Context) {
+        crate::trace!("back from_tray={}", self.from_tray);
         if self.from_tray {
             self.from_tray = false;
             self.saved_pos = None;
-            tray::hide_main();
+            self.to_tray_after_frames = 2;
+            ctx.request_repaint();
         } else {
             self.restore_main(ctx);
         }
@@ -217,8 +224,14 @@ impl App {
     // ------------------------------------------------------------------ capture flow
 
     fn start_capture(&mut self, ctx: &Context, mode: CaptureMode) {
+        crate::trace!("start_capture {mode:?} flow_idle={} overlay={}", matches!(self.flow, Flow::Idle), self.overlay.is_some());
         if self.overlay.is_some() || !matches!(self.flow, Flow::Idle) {
             return;
+        }
+        if self.to_tray_after_frames > 0 {
+            // still on its way back to the tray: this capture goes back there too
+            self.to_tray_after_frames = 0;
+            self.from_tray = true;
         }
         if self.recorder.is_some() {
             if matches!(mode, CaptureMode::Video | CaptureMode::VideoRegion) {
@@ -273,6 +286,7 @@ impl App {
     }
 
     fn restore_main(&mut self, ctx: &Context) {
+        crate::trace!("restore_main");
         self.from_tray = false;
         if tray::is_hidden() {
             tray::wake(false);
@@ -303,6 +317,7 @@ impl App {
                     return;
                 }
                 self.flow = Flow::Idle;
+                crate::trace!("grab {mode:?}");
                 self.grab(ctx, mode);
             }
         }
@@ -363,6 +378,7 @@ impl App {
     }
 
     fn open_overlay(&mut self, ctx: &Context, mode: OverlayMode, desktop: Desktop) {
+        crate::trace!("open_overlay");
         let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
         let k = |id: &str| crate::shortcuts::combo(&self.settings.shortcuts, id);
         self.overlay = Some(Overlay::new(mode, desktop, self.settings.magnifier, self.settings.magnifier_grid, ppp, k("selection_cancel"), k("selection_full")));
@@ -373,6 +389,7 @@ impl App {
         match ov.show(ctx) {
             OverlayResult::Pending => {}
             OverlayResult::Cancel => {
+                crate::trace!("overlay cancel");
                 self.overlay = None;
                 self.back(ctx);
             }
@@ -1370,6 +1387,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        crate::trace!("frame hidden={} overlay={}", tray::is_hidden(), self.overlay.is_some());
         // "Seguir o Windows" re-reads Windows' choice every couple of seconds
         if self.theme_checked.elapsed() > Duration::from_secs(2) || self.applied_dark.is_none() {
             self.theme_checked = Instant::now();
@@ -1388,6 +1406,14 @@ impl eframe::App for App {
             self.hide_after_frames -= 1;
             tray::hide_main();
             if self.hide_after_frames > 0 {
+                ctx.request_repaint();
+            }
+        }
+        if self.to_tray_after_frames > 0 {
+            self.to_tray_after_frames -= 1;
+            if self.to_tray_after_frames == 0 {
+                tray::hide_main();
+            } else {
                 ctx.request_repaint();
             }
         }

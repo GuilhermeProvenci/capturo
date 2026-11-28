@@ -59,6 +59,7 @@ impl Hotkeys {
         let ctx = ctx.clone();
         let actions: Vec<(u32, HotAction)> = bindings.iter().map(|b| (b.hotkey.id(), b.action)).collect();
         GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+            crate::trace!("hotkey {} {:?}", ev.id(), ev.state());
             if ev.state() == HotKeyState::Pressed {
                 // the window may be hidden in the tray, where it runs no frames: wake it first
                 let capture = actions.iter().find(|(id, _)| *id == ev.id()).map(|(_, a)| matches!(a, HotAction::Capture(_)));

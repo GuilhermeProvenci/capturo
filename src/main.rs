@@ -9,6 +9,7 @@ mod gallery;
 mod hotkeys;
 mod import;
 mod overlay;
+mod trace;
 mod tray;
 mod render;
 mod settings;
@@ -19,6 +20,7 @@ mod video;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
+    trace::init();
     let args: Vec<String> = std::env::args().collect();
     // Developer self-test: grab the desktop and record 2 s of video into a folder, then exit.
     if let Some(dir) = args.iter().position(|a| a == "--selftest").and_then(|i| args.get(i + 1)) {
@@ -95,10 +97,10 @@ fn single_instance() -> bool {
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
         use windows_sys::Win32::System::Threading::CreateMutexW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_APP, WM_LBUTTONUP};
-        let name: Vec<u16> = "CapturoAppMutex\0".encode_utf16().collect();
+        let name: Vec<u16> = format!("CapturoAppMutex{}\0", settings::instance_suffix()).encode_utf16().collect();
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            let class: Vec<u16> = "CapturoTrayWindow\0".encode_utf16().collect();
+            let class: Vec<u16> = format!("CapturoTrayWindow{}\0", settings::instance_suffix()).encode_utf16().collect();
             let tray = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
             if !tray.is_null() {
                 unsafe { SendMessageW(tray, WM_APP + 1, 1, WM_LBUTTONUP as isize) };

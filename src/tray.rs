@@ -87,7 +87,7 @@ mod win {
     use super::*;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, RedrawWindow, RDW_INTERNALPAINT};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -245,7 +245,7 @@ mod win {
 
     pub fn create() -> isize {
         unsafe {
-            let class = wide("CapturoTrayWindow");
+            let class = wide(&format!("CapturoTrayWindow{}", crate::settings::instance_suffix()));
             let hinst = GetModuleHandleW(null_mut());
             let wc = WNDCLASSW {
                 style: 0,
@@ -321,6 +321,10 @@ mod win {
                 }
                 SetForegroundWindow(hwnd);
             }
+            // A repaint the app asked for while the window was hidden never arrived (Windows
+            // sends no WM_PAINT to hidden windows) and egui still waits for it, ignoring new
+            // requests: without this the window stays frozen until it gets some input.
+            RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INTERNALPAINT);
         }
     }
 
@@ -368,6 +372,7 @@ pub fn dispatch(ev: TrayEvent) {
 /// Makes the app run frames again. `for_capture` keeps the window off screen.
 pub fn wake(for_capture: bool) {
     let Some(s) = SHARED.get() else { return };
+    crate::trace!("tray wake for_capture={for_capture} hidden={}", s.hidden.load(Ordering::SeqCst));
     let main = s.main.load(Ordering::SeqCst);
     #[cfg(windows)]
     {
@@ -387,6 +392,7 @@ pub fn wake(for_capture: bool) {
 /// Hides the main window; the app keeps running in the tray.
 pub fn hide_main() {
     let Some(s) = SHARED.get() else { return };
+    crate::trace!("tray hide_main");
     #[cfg(windows)]
     {
         if let Some(pos) = win::hide(s.main.load(Ordering::SeqCst)) {
@@ -414,7 +420,7 @@ pub fn remove() {
 /// Start with Windows: a Run entry under the current user, starting in the tray.
 pub fn set_autostart(on: bool) {
     #[cfg(windows)]
-    {
+    if crate::settings::profile().is_none() {
         use std::os::windows::process::CommandExt;
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         let mut cmd = std::process::Command::new("reg");
