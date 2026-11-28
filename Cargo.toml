@@ -1,6 +1,6 @@
 [package]
 name = "capturo"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "Capturas de tela, anotações e gravação de vídeo"
 

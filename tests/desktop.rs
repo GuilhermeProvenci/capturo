@@ -559,16 +559,11 @@ fn screenshot(path: &Path) {
     image::RgbaImage::from_raw(w as u32, h as u32, px).unwrap().save(path).unwrap();
 }
 
-/// The video editor's engine on a generated video: cuts, crop, scale, sound and GIF.
-#[test]
-#[ignore = "precisa do FFmpeg instalado"]
-fn editor_de_video_corta_recorta_e_exporta() {
-    let ff = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join(r"Microsoft\WinGet\Links\ffmpeg.exe")).filter(|p| p.is_file());
-    let Some(ff) = ff else {
-        eprintln!("FFmpeg não encontrado: teste pulado");
-        return;
-    };
-    let dir = std::env::temp_dir().join(format!("capturo-editor-{}", std::process::id()));
+/// A 12 s 1280x720 test video with sound (moving picture with a clock), made by FFmpeg, in a
+/// fresh folder. None when FFmpeg is not installed.
+fn test_video(name: &str) -> Option<(PathBuf, PathBuf)> {
+    let ff = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join(r"Microsoft\WinGet\Links\ffmpeg.exe")).filter(|p| p.is_file())?;
+    let dir = std::env::temp_dir().join(format!("capturo-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let video = dir.join("teste.mp4");
@@ -580,6 +575,132 @@ fn editor_de_video_corta_recorta_e_exporta() {
         .unwrap()
         .success();
     assert!(ok, "gerar o vídeo de teste");
+    Some((dir, video))
+}
+
+/// #11: dragging the playhead shows the picture following the mouse, not a few frames a second.
+#[test]
+#[ignore = "usa o mouse e a tela do Windows (e o FFmpeg)"]
+fn arrastar_na_linha_do_tempo_e_fluido() {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, SetForegroundWindow};
+    let Some((dir, video)) = test_video("arraste") else {
+        eprintln!("FFmpeg não encontrado: teste pulado");
+        return;
+    };
+    dpi_aware();
+    let profile = dir.join("perfil");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("settings.json"), r#"{"hotkeys_enabled": false, "tray_hint_shown": true, "theme": "dark"}"#).unwrap();
+    let mut child = launch(&profile, false).arg("--edit-video").arg(&video).spawn().unwrap();
+    let pid = child.id();
+    let main = wait("a janela do editor", Duration::from_secs(15), || top_windows().into_iter().find(|w| w.pid == pid && w.title == MAIN_TITLE && w.visible).map(|w| w.hwnd));
+    // time to read the details and to fill the scrubbing frames (12 s decode in ~1.5 s)
+    std::thread::sleep(Duration::from_secs(4));
+    // in front for sure (Windows lets a program bring another forward right after a key press)
+    wait("o editor ficar na frente", Duration::from_secs(5), || {
+        keys(&[VK_MENU]);
+        unsafe { SetForegroundWindow(main) };
+        std::thread::sleep(Duration::from_millis(100));
+        (unsafe { GetForegroundWindow() } == main).then_some(())
+    });
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut origin = POINT { x: 0, y: 0 };
+    let k = unsafe {
+        GetClientRect(main, &mut rc);
+        ClientToScreen(main, &mut origin);
+        GetDpiForWindow(main) as f32 / 96.0
+    };
+    let s = |v: f32| (v * k).round() as i32;
+    // the timeline is 82 points above the bottom; the picture is between the top bar and the controls
+    let y_tl = origin.y + rc.bottom - s(82.0);
+    let (x0, x1) = (origin.x + s(60.0), origin.x + rc.right - s(60.0));
+    let pic = (origin.x + s(40.0), origin.y + s(80.0), rc.right - s(80.0), rc.bottom - s(280.0));
+    let watch = FrameCounter::start(pic);
+    unsafe { SetCursorPos(x0, y_tl) };
+    std::thread::sleep(Duration::from_millis(200));
+    send(&[mouse_button(MOUSEEVENTF_LEFTDOWN)]);
+    for i in 1..=80 {
+        unsafe { SetCursorPos(x0 + (x1 - x0) * i / 80, y_tl) };
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    send(&[mouse_button(MOUSEEVENTF_LEFTUP)]);
+    std::thread::sleep(Duration::from_millis(300));
+    let changes = watch.stop();
+    let _ = child.kill();
+    let _ = child.wait();
+    // what the editor showed while dragging (its log in the test profile)
+    let log = std::fs::read_to_string(profile.join("capturo.log")).unwrap_or_default();
+    let cached = log.lines().filter(|l| l.contains("scrub cached")).count();
+    let exact = log.lines().filter(|l| l.contains("scrub exact")).count();
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("arrastando 2 s: {cached} quadros do cache + {exact} exatos; a tela mudou {changes} vezes");
+    assert!(cached + exact >= 40, "arraste pouco fluido: só {} quadros em 2 s", cached + exact);
+}
+
+/// Counts how many times a screen area changes (sampled small, as fast as it goes).
+struct FrameCounter {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<u32>,
+}
+
+impl FrameCounter {
+    fn start(area: (i32, i32, i32, i32)) -> FrameCounter {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || unsafe {
+            use windows_sys::Win32::Graphics::Gdi::*;
+            dpi_aware();
+            let (x, y, aw, ah) = area;
+            let (w, h) = (48i32, 27i32);
+            let screen = GetDC(std::ptr::null_mut());
+            let mem = CreateCompatibleDC(screen);
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let old = SelectObject(mem, bmp as _);
+            SetStretchBltMode(mem, COLORONCOLOR);
+            let mut last: Vec<u8> = Vec::new();
+            let mut changes = 0u32;
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                StretchBlt(mem, 0, 0, w, h, screen, x, y, aw, ah, SRCCOPY);
+                let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+                if !last.is_empty() && px != last {
+                    changes += 1;
+                }
+                last = px;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            SelectObject(mem, old);
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            changes
+        });
+        FrameCounter { stop, thread }
+    }
+
+    fn stop(self) -> u32 {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.thread.join().unwrap()
+    }
+}
+
+/// The video editor's engine on a generated video: cuts, crop, scale, sound and GIF.
+#[test]
+#[ignore = "precisa do FFmpeg instalado"]
+fn editor_de_video_corta_recorta_e_exporta() {
+    let Some((dir, video)) = test_video("editor") else {
+        eprintln!("FFmpeg não encontrado: teste pulado");
+        return;
+    };
     let out = Command::new(env!("CARGO_BIN_EXE_capturo")).arg("--media-check").arg(&video).arg(dir.join("out")).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     eprintln!("{text}");

@@ -70,6 +70,8 @@ pub struct App {
     video_editor: Option<VideoEditor>,
     /// A video to open in the editor in this frame's update.
     open_video: Option<PathBuf>,
+    /// A video whose details are being read, before the editor opens.
+    opening_video: Option<(PathBuf, std::sync::mpsc::Receiver<Result<crate::media::Info, String>>)>,
     hotkeys: Option<Hotkeys>,
     hotkey_error: Option<String>,
     font: FontArc,
@@ -192,6 +194,7 @@ impl App {
             // `--demo-ffmpeg` (with --screenshot) shows the dialog
             ffmpeg_prompt: screenshot.is_some() && std::env::args().any(|a| a == "--demo-ffmpeg"),
             video_editor: None,
+            opening_video: None,
             // `--edit-video <file>`: opens a video in the editor (developer checks)
             open_video: std::env::args().position(|a| a == "--edit-video").and_then(|i| std::env::args().nth(i + 1)).map(PathBuf::from),
             hotkeys,
@@ -317,13 +320,31 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Reads the video's details on another thread (#12: the window never freezes); the editor
+    /// opens in `poll_opening_video` when they arrive.
     fn open_video_editor(&mut self, ctx: &Context, path: PathBuf) {
         let Some(ff) = self.ffmpeg.clone() else {
             self.ffmpeg_prompt = true;
             return;
         };
-        match VideoEditor::open(&ff, &path, self.settings.video_export.clone(), ctx) {
-            Ok(mut ve) => {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p, c) = (path.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::media::probe(&ff, &p));
+            c.request_repaint();
+        });
+        self.opening_video = Some((path, rx));
+    }
+
+    fn poll_opening_video(&mut self, ctx: &Context) {
+        let Some((path, rx)) = &self.opening_video else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        let path = path.clone();
+        self.opening_video = None;
+        let Some(ff) = self.ffmpeg.clone() else { return };
+        match result {
+            Ok(info) => {
+                let mut ve = VideoEditor::open(&ff, &path, info, self.settings.video_export.clone(), ctx);
                 // `--demo-video-edits` (with --screenshot): sample cuts and crop, for pictures
                 if self.shot.is_some() && std::env::args().any(|a| a == "--demo-video-edits") {
                     ve.demo_edits();
@@ -1824,6 +1845,7 @@ impl eframe::App for App {
         if let Some(p) = self.open_video.take() {
             self.open_video_editor(ctx, p);
         }
+        self.poll_opening_video(ctx);
         if self.run_video_editor(ctx) {
             // the video editor fills the window
         } else if let Some(ed) = &mut self.editor {
