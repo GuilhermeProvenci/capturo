@@ -343,7 +343,7 @@ fn verify(path: &Path, rel: &Release) -> Result<(), String> {
 }
 
 /// SHA-256 in lowercase hex, by certutil (part of Windows).
-fn sha256(path: &Path) -> Result<String, String> {
+pub fn sha256(path: &Path) -> Result<String, String> {
     let mut c = Command::new("certutil");
     #[cfg(windows)]
     {

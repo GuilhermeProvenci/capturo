@@ -64,6 +64,8 @@ pub struct App {
     rec_frame: Option<crate::winutil::RecFrame>,
     /// The recording bar was found and left out of the video.
     recbar_ready: bool,
+    /// The "precisa do FFmpeg" dialog (download or choose the file).
+    ffmpeg_prompt: bool,
     hotkeys: Option<Hotkeys>,
     hotkey_error: Option<String>,
     font: FontArc,
@@ -137,7 +139,9 @@ impl App {
             (None, None)
         };
         tray::set_menu_keys(menu_keys(&settings));
-        let ffmpeg = video::find_ffmpeg(&settings.ffmpeg_path);
+        // `--demo-ffmpeg` (with --screenshot): as if FFmpeg were not on the computer
+        let demo_no_ffmpeg = screenshot.is_some() && std::env::args().any(|a| a == "--demo-ffmpeg");
+        let ffmpeg = if demo_no_ffmpeg { None } else { video::find_ffmpeg(&settings.ffmpeg_path) };
         *gallery.ffmpeg.lock().unwrap() = ffmpeg.clone();
         // the notification-area icon (not in check/screenshot runs)
         let tray_rx = if screenshot.is_none() {
@@ -181,6 +185,8 @@ impl App {
             recorder: None,
             rec_frame: None,
             recbar_ready: false,
+            // `--demo-ffmpeg` (with --screenshot) shows the dialog
+            ffmpeg_prompt: screenshot.is_some() && std::env::args().any(|a| a == "--demo-ffmpeg"),
             hotkeys,
             hotkey_error,
             font,
@@ -265,10 +271,14 @@ impl App {
             return;
         }
         if matches!(mode, CaptureMode::Video | CaptureMode::VideoRegion) && self.ffmpeg.is_none() {
-            self.ffmpeg = video::find_ffmpeg(&self.settings.ffmpeg_path);
+            self.set_ffmpeg(video::find_ffmpeg(&self.settings.ffmpeg_path));
             if self.ffmpeg.is_none() {
-                self.toast("Para gravar vídeo é preciso o FFmpeg. Indique o arquivo ffmpeg.exe nas Configurações.");
-                self.show_settings = true;
+                // offer to download it (the window comes out of the tray to ask)
+                self.ffmpeg_prompt = true;
+                if tray::is_hidden() {
+                    tray::wake(false);
+                }
+                self.restore_main(ctx);
                 return;
             }
         }
@@ -298,6 +308,51 @@ impl App {
             Flow::Hiding { mode, at: Instant::now() + Duration::from_millis(320) }
         };
         ctx.request_repaint();
+    }
+
+    /// FFmpeg found (or downloaded): the gallery uses it too, for the video thumbnails.
+    fn set_ffmpeg(&mut self, ff: Option<PathBuf>) {
+        *self.gallery.ffmpeg.lock().unwrap() = ff.clone();
+        self.ffmpeg = ff;
+    }
+
+    /// "FFmpeg não encontrado" with the download (and its progress) and the file choice.
+    /// True when the person chose an ffmpeg.exe or the download finished.
+    fn ffmpeg_missing_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let pal = ui_kit::palette(self.settings.dark_mode);
+        let mut found = false;
+        match crate::ffmpeg_get::state() {
+            crate::ffmpeg_get::State::Downloading(got, total) => {
+                let frac = if total > 0 { got as f32 / total as f32 } else { 0.0 };
+                ui.add(egui::ProgressBar::new(frac).desired_width(ui.available_width().min(380.0)).text(format!("Baixando o FFmpeg… {}", crate::ffmpeg_get::progress_text(got, total))));
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
+            crate::ffmpeg_get::State::Unpacking => {
+                ui.add(egui::ProgressBar::new(1.0).desired_width(ui.available_width().min(380.0)).text("Conferindo e instalando…"));
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
+            state => {
+                if let crate::ffmpeg_get::State::Failed(e) = &state {
+                    ui.label(egui::RichText::new(format!("O download não deu certo: {e}")).size(12.0).color(DANGER));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let label = format!("Baixar o FFmpeg ({})", crate::ffmpeg_get::SIZE_TEXT);
+                    if ui_kit::action_button(ui, Icon::Save, &label, true).clicked() {
+                        crate::ffmpeg_get::start(ui.ctx());
+                    }
+                    if ui.button("Já tenho: escolher o ffmpeg.exe…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("ffmpeg", &["exe"]).pick_file() {
+                            self.settings.ffmpeg_path = f.display().to_string();
+                            self.settings.save();
+                            self.set_ffmpeg(video::find_ffmpeg(&self.settings.ffmpeg_path));
+                            found = self.ffmpeg.is_some();
+                        }
+                    }
+                });
+                ui.label(egui::RichText::new("Vem do site oficial de builds do FFmpeg para Windows (gyan.dev) e fica só para o Capturo.").size(11.5).color(pal.muted));
+            }
+        }
+        found
     }
 
     fn hide_main(&mut self, ctx: &Context) {
@@ -811,8 +866,8 @@ impl App {
                             action = Some(CaptureMode::VideoRegion);
                         }
                     }
-                    if self.ffmpeg.is_none() {
-                        ui.label(egui::RichText::new("Precisa do FFmpeg (veja Configurações).").size(12.0).color(pal.muted));
+                    if self.ffmpeg.is_none() && ui.link(egui::RichText::new("Precisa do FFmpeg: baixar agora").size(12.0)).clicked() {
+                        self.ffmpeg_prompt = true;
                     }
                 });
             });
@@ -977,6 +1032,8 @@ impl App {
         let mut autostart: Option<bool> = None;
         let mut check_update = false;
         let mut install_update = false;
+        let mut open_ffmpeg = false;
+        let mut ffmpeg_changed = false;
         egui::Window::new("Configurações")
             .open(&mut open)
             .collapsible(false)
@@ -1040,13 +1097,16 @@ impl App {
                         }
                         None => {
                             ui.label(egui::RichText::new("FFmpeg não encontrado — a gravação de vídeo precisa dele.").size(12.0).color(DANGER));
+                            if ui_kit::action_button(ui, Icon::Save, "Baixar ou escolher o FFmpeg…", true).clicked() {
+                                open_ffmpeg = true;
+                            }
                         }
                     }
-                    if ui.button("Escolher o ffmpeg.exe…").clicked() {
+                    if self.ffmpeg.is_some() && ui.button("Escolher outro ffmpeg.exe…").clicked() {
                         if let Some(f) = rfd::FileDialog::new().add_filter("ffmpeg", &["exe"]).pick_file() {
                             s.ffmpeg_path = f.display().to_string();
-                            self.ffmpeg = video::find_ffmpeg(&s.ffmpeg_path);
                             changed = true;
+                            ffmpeg_changed = true;
                         }
                     }
 
@@ -1171,6 +1231,12 @@ impl App {
                     }
                 });
             });
+        if open_ffmpeg {
+            self.ffmpeg_prompt = true;
+        }
+        if ffmpeg_changed {
+            self.set_ffmpeg(video::find_ffmpeg(&self.settings.ffmpeg_path));
+        }
         if check_update {
             updater::check_now();
             ctx.request_repaint_after(Duration::from_millis(400));
@@ -1333,6 +1399,24 @@ impl App {
     }
 
     fn modals(&mut self, ctx: &Context) {
+        if self.ffmpeg_prompt {
+            let mut open = true;
+            let mut found = false;
+            egui::Window::new("Gravar vídeo precisa do FFmpeg")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(440.0)
+                .anchor(Align2::CENTER_CENTER, Vec2Zero::zero())
+                .show(ctx, |ui| {
+                    ui.label("O FFmpeg é o programa que grava a tela em vídeo. Ele não foi encontrado neste computador.");
+                    ui.add_space(8.0);
+                    found = self.ffmpeg_missing_ui(ui);
+                });
+            if found || self.ffmpeg.is_some() || (!open && !crate::ffmpeg_get::busy()) {
+                self.ffmpeg_prompt = false;
+            }
+        }
         if let Some(list) = self.window_picker.clone() {
             let pal = ui_kit::palette(self.settings.dark_mode);
             let mut open = true;
@@ -1608,6 +1692,13 @@ impl eframe::App for App {
             || !matches!(self.flow, Flow::Idle)
             || self.import_ui.as_ref().map(|i| i.progress.is_some() && i.done.is_none()).unwrap_or(false);
         updater::set_busy(busy);
+        // FFmpeg downloaded in the app: ready to record
+        if let crate::ffmpeg_get::State::Done(p) = crate::ffmpeg_get::state() {
+            if self.ffmpeg.as_ref() != Some(&p) {
+                self.set_ffmpeg(Some(p));
+                self.toast("FFmpeg instalado: já dá para gravar vídeo.");
+            }
+        }
         if let Some(v) = updater::take_announce() {
             if !tray::is_hidden() {
                 self.toast(format!("Versão {v} baixada: ela é instalada quando o Capturo for para a bandeja."));
