@@ -121,6 +121,7 @@ pub struct VideoEditor {
     pos: f64,
     playing: Option<Playing>,
     seeker: Seeker,
+    scrub: ScrubCache,
     thumbs_rx: Option<Receiver<Vec<ColorImage>>>,
     thumbs: Vec<TextureHandle>,
     t_in: f64,
@@ -140,10 +141,59 @@ pub struct VideoEditor {
 
 const PREVIEW_MAX: [u32; 2] = [1280, 720];
 const THUMBS: usize = 16;
+/// Memory for the scrubbing frames (#11), and how dense they get at most: a hand never tells
+/// more than ~12 pictures a second apart while dragging.
+const SCRUB_BUDGET: usize = 128 * 1024 * 1024;
+const SCRUB_MAX_RATE: f64 = 12.0;
+
+/// Small frames of the whole video, decoded once in the background (one FFmpeg pass), shown at
+/// once while scrubbing; the exact frame follows from the Seeker. As dense as fits in
+/// SCRUB_BUDGET: 12 a second of a clip under a minute (~33 MB for 12 s), about one a second of
+/// a ten-minute video.
+struct ScrubCache {
+    frames: Arc<Mutex<Vec<Arc<ColorImage>>>>,
+    /// Frames per second of video kept.
+    rate: f64,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ScrubCache {
+    fn start(ff: &Path, file: &Path, info: &Info, ctx: &Context) -> ScrubCache {
+        let size = media::preview_size(info, [320, 180]);
+        let max_frames = (SCRUB_BUDGET / (size[0] * size[1] * 4)).max(1);
+        let rate = (max_frames as f64 / info.duration.max(0.1)).clamp(0.2, SCRUB_MAX_RATE.min(media::player_fps(info)));
+        let frames: Arc<Mutex<Vec<Arc<ColorImage>>>> = Arc::default();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ff, file, ctx, out, flag) = (ff.to_path_buf(), file.to_path_buf(), ctx.clone(), frames.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let Ok(stream) = FrameStream::start(&ff, &file, 0.0, size, rate, &ctx) else { return };
+            while let Ok(f) = stream.rx.recv() {
+                if flag.load(Ordering::SeqCst) {
+                    break; // dropping the stream stops FFmpeg
+                }
+                out.lock().unwrap().push(Arc::new(f.image));
+            }
+        });
+        ScrubCache { frames, rate, stop }
+    }
+
+    /// The cached frame nearest to `t`, once decoded that far.
+    fn at(&self, t: f64) -> Option<Arc<ColorImage>> {
+        let i = (t * self.rate).round().max(0.0) as usize;
+        self.frames.lock().unwrap().get(i).cloned()
+    }
+}
+
+impl Drop for ScrubCache {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
 
 impl VideoEditor {
-    pub fn open(ff: &Path, path: &Path, prefs: ExportPrefs, ctx: &Context) -> Result<VideoEditor, String> {
-        let info = media::probe(ff, path)?;
+    /// `info` comes from media::probe, read on another thread so opening never freezes the
+    /// window (#12).
+    pub fn open(ff: &Path, path: &Path, info: Info, prefs: ExportPrefs, ctx: &Context) -> VideoEditor {
         // a first guess; picture() then follows the size the video really takes on screen
         let size = media::preview_size(&info, [960, 540]);
         let seeker = Seeker::new(ff.to_path_buf(), path.to_path_buf(), ctx.clone());
@@ -158,7 +208,7 @@ impl VideoEditor {
             });
         }
         let crop = Rect::from_min_size(pos2(0.0, 0.0), vec2(info.width as f32, info.height as f32)).shrink2(vec2(info.width as f32 * 0.1, info.height as f32 * 0.1));
-        Ok(VideoEditor {
+        VideoEditor {
             path: path.to_path_buf(),
             ff: ff.to_path_buf(),
             file_bytes: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
@@ -168,6 +218,7 @@ impl VideoEditor {
             pos: 0.0,
             playing: None,
             seeker,
+            scrub: ScrubCache::start(ff, path, &info, ctx),
             thumbs_rx: Some(rx),
             thumbs: Vec::new(),
             t_in: 0.0,
@@ -181,7 +232,7 @@ impl VideoEditor {
             export: None,
             prefs,
             info,
-        })
+        }
     }
 
     /// Sample cuts and crop, for pictures of the editor.
@@ -219,7 +270,8 @@ impl VideoEditor {
         Edit { keep: self.keep(), crop }
     }
 
-    fn show_image(&mut self, ctx: &Context, img: ColorImage) {
+    /// `img`: a decoded frame, or a cached one shared without copying (ImageData::Color(Arc)).
+    fn show_image(&mut self, ctx: &Context, img: impl Into<egui::ImageData>) {
         match &mut self.tex {
             // the same texture, new pixels: no new GPU allocation per frame
             Some(t) => t.set(img, TextureOptions::LINEAR),
@@ -252,16 +304,30 @@ impl VideoEditor {
         }
     }
 
-    fn seek(&mut self, t: f64) {
+    fn seek(&mut self, ctx: &Context, t: f64) {
+        let t = t.clamp(0.0, self.info.duration);
+        // a drag repeats the same point every frame while the mouse rests: nothing to do
+        if self.playing.is_none() && t == self.pos {
+            return;
+        }
         self.pause();
-        self.pos = t.clamp(0.0, self.info.duration);
+        self.pos = t;
+        // at once: the nearest small frame (#11); the exact one follows
+        if let Some(img) = self.scrub.at(self.pos) {
+            crate::trace!("scrub cached {:.2}", self.pos);
+            self.show_image(ctx, egui::ImageData::Color(img));
+        }
         self.seeker.request(self.pos, self.size);
     }
 
     fn advance(&mut self, ctx: &Context) {
-        // a scrub frame that arrives after play started is stale
-        if let Ok((_, img)) = self.seeker.rx.try_recv() {
-            if self.playing.is_none() {
+        // the exact frame, unless playback started, or the playhead moved on (a newer request is
+        // coming) and the scrubbing frames already show where it is; where they do not reach
+        // yet (a long video still being read), a late exact frame is better than none
+        if let Ok((t, img)) = self.seeker.rx.try_recv() {
+            let current = (t - self.pos).abs() < 0.5 / self.fps;
+            if self.playing.is_none() && (current || self.scrub.at(self.pos).is_none()) {
+                crate::trace!("scrub exact {t:.2}");
                 self.show_image(ctx, img);
             }
         }
@@ -373,10 +439,10 @@ impl VideoEditor {
             }
         }
         if left {
-            self.seek(self.pos - 1.0 / self.fps);
+            self.seek(ctx, self.pos - 1.0 / self.fps);
         }
         if right {
-            self.seek(self.pos + 1.0 / self.fps);
+            self.seek(ctx, self.pos + 1.0 / self.fps);
         }
     }
 
@@ -392,10 +458,10 @@ impl VideoEditor {
                 }
             }
             if ui.add(egui::Button::new("|◀").min_size(vec2(30.0, 30.0))).on_hover_text("Quadro anterior (←)").clicked() {
-                self.seek(self.pos - 1.0 / self.fps);
+                self.seek(ctx, self.pos - 1.0 / self.fps);
             }
             if ui.add(egui::Button::new("▶|").min_size(vec2(30.0, 30.0))).on_hover_text("Próximo quadro (→)").clicked() {
-                self.seek(self.pos + 1.0 / self.fps);
+                self.seek(ctx, self.pos + 1.0 / self.fps);
             }
             ui.label(egui::RichText::new(format!("{} / {}", fmt_time(self.pos), fmt_time(self.info.duration))).monospace());
             ui.add_space(12.0);
@@ -495,17 +561,17 @@ impl VideoEditor {
                 let t = t_of(pt.x);
                 if h == 0 {
                     self.t_in = t.min(self.t_out - 0.1).max(0.0);
-                    self.seek(self.t_in);
+                    self.seek(ctx, self.t_in);
                 } else {
                     self.t_out = t.max(self.t_in + 0.1).min(self.info.duration);
-                    self.seek(self.t_out);
+                    self.seek(ctx, self.t_out);
                 }
             } else {
                 self.handle_drag = None;
             }
         } else if resp.dragged() || resp.clicked() {
             if let Some(pt) = pointer {
-                self.seek(t_of(pt.x));
+                self.seek(ctx, t_of(pt.x));
             }
         }
         if resp.hovered() {
