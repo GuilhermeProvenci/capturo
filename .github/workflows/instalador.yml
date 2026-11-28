@@ -41,9 +41,8 @@ jobs:
       - name: Testes
         run: cargo test --release --locked
 
-      # abrem o capturo.exe, apertam o atalho, mexem o mouse e conferem as janelas
-      - name: Testes de desktop (atalho, seleção, bandeja)
-        run: cargo test --release --locked --test desktop -- --ignored --test-threads=1
+      # Os testes de desktop (tests/desktop.rs) não rodam aqui: o runner do GitHub não tem
+      # uma área de trabalho onde a janela do Capturo apareça. Rode-os no seu Windows.
 
       - name: Inno Setup ${{ env.INNO_VERSION }}
         shell: pwsh

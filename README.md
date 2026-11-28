@@ -63,7 +63,7 @@ cargo test --release                                                  # testes r
 cargo test --release --test desktop -- --ignored --test-threads=1     # testes de desktop
 ```
 
-Os testes de desktop (`tests/desktop.rs`) abrem o `capturo.exe` de verdade, num perfil separado (variável `CAPTURO_PROFILE`), então rodam mesmo com o Capturo aberto. Eles apertam o atalho de captura com o programa na bandeja e com a janela aberta, conferem que a seleção abre na frente e recebe o teclado, que o `Esc` fecha sem deixar tela preta, que arrastar e `Enter` salvam a área certa, que a galeria aparece depois de capturar e que abrir o Capturo de novo mostra a janela já aberta. Usam o teclado e o mouse por uns 15 s: não mexa neles enquanto rodam. Quando um falha, o teste mostra o log do que o programa fez (`capturo.log` do perfil).
+Os testes de desktop (`tests/desktop.rs`) abrem o `capturo.exe` de verdade, num perfil separado (variável `CAPTURO_PROFILE`), então rodam mesmo com o Capturo aberto. Eles apertam o atalho de captura com o programa na bandeja e com a janela aberta, conferem que a seleção abre na frente e recebe o teclado, que o `Esc` fecha sem deixar tela preta, que arrastar e `Enter` salvam a área certa, que a galeria aparece depois de capturar e que abrir o Capturo de novo mostra a janela já aberta. Usam o teclado e o mouse por uns 15 s: não mexa neles enquanto rodam. Quando um falha, o teste mostra o log do que o programa fez (`capturo.log` do perfil). Não rodam no GitHub Actions (o runner não tem área de trabalho pra janela): rode antes de abrir uma PR.
 
 ### Release pelo GitHub Actions
 
