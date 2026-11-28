@@ -201,3 +201,41 @@ impl Drop for RecFrame {
         }
     }
 }
+
+/// Puts back in screenshots and recordings a window left out by `exclude_from_capture`.
+pub fn include_in_capture(hwnd: isize) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_NONE};
+        SetWindowDisplayAffinity(hwnd as _, WDA_NONE);
+    }
+    let _ = hwnd;
+}
+
+/// The window's rectangle in screen pixels: left, top, right, bottom.
+pub fn window_rect(hwnd: isize) -> Option<[i32; 4]> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd as _, &mut r) != 0 {
+            return Some([r.left, r.top, r.right, r.bottom]);
+        }
+    }
+    let _ = hwnd;
+    None
+}
+
+/// This is a Remote Desktop session (a window left out of captures does not reach it either).
+pub fn remote_session() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        GetSystemMetrics(SM_REMOTESESSION) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}

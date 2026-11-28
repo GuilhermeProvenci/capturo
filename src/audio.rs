@@ -135,12 +135,23 @@ fn header(frames: u64) -> [u8; HEADER as usize] {
 /// Joins WAV files written by this module into one, dropping `skip[i]` frames from the start
 /// of file i (the sound recorded before that piece of video began).
 pub fn join(parts: &[(PathBuf, u64)], out: &Path) -> std::io::Result<u64> {
+    use std::io::Read;
     let mut w = WavWriter::create(out)?;
+    // in pieces of 1 MiB (a whole number of frames): 15 minutes of sound is ~330 MB, never read
+    // into memory at once
+    let mut buf = vec![0u8; FRAME * 131_072];
     for (path, skip) in parts {
-        let bytes = std::fs::read(path)?;
-        let start = (HEADER as usize + *skip as usize * FRAME).min(bytes.len());
-        let body = &bytes[start..];
-        w.write(&body[..body.len() / FRAME * FRAME])?;
+        let mut f = std::fs::File::open(path)?;
+        let len = f.metadata()?.len();
+        let start = (HEADER + skip * FRAME as u64).min(len);
+        let mut left = (len - start) / FRAME as u64 * FRAME as u64;
+        f.seek(SeekFrom::Start(start))?;
+        while left > 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            f.read_exact(&mut buf[..n])?;
+            w.write(&buf[..n])?;
+            left -= n as u64;
+        }
     }
     w.finish()
 }

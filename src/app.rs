@@ -63,8 +63,8 @@ pub struct App {
     recorder: Option<Recorder>,
     /// The frame around the area being recorded.
     rec_frame: Option<crate::winutil::RecFrame>,
-    /// The recording bar was found and left out of the video.
-    recbar_ready: bool,
+    /// Whether the recording bar is left out of the video now (None until the bar exists).
+    recbar_excluded: Option<bool>,
     /// The "precisa do FFmpeg" dialog (download or choose the file).
     ffmpeg_prompt: bool,
     video_editor: Option<VideoEditor>,
@@ -95,6 +95,9 @@ pub struct App {
     /// windows run no frames, so hiding at once leaves it frozen on screen (a black screen).
     to_tray_after_frames: u32,
     theme_checked: Instant,
+    /// Stopped recordings being put together (sound mixed in, MP4 written, thumbnail) on their
+    /// own threads: for a long recording that takes a while, and the window keeps working.
+    finishing: Vec<std::thread::JoinHandle<Result<PathBuf, String>>>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -190,7 +193,7 @@ impl App {
             overlay: None,
             recorder: None,
             rec_frame: None,
-            recbar_ready: false,
+            recbar_excluded: None,
             // `--demo-ffmpeg` (with --screenshot) shows the dialog
             ffmpeg_prompt: screenshot.is_some() && std::env::args().any(|a| a == "--demo-ffmpeg"),
             video_editor: None,
@@ -216,6 +219,7 @@ impl App {
             hide_after_frames: if start_hidden { 3 } else { 0 },
             to_tray_after_frames: 0,
             theme_checked: Instant::now(),
+            finishing: Vec::new(),
         }
     }
 
@@ -246,6 +250,7 @@ impl App {
         if self.recorder.is_some() {
             self.stop_recording(ctx);
         }
+        self.wait_finishing();
         // a downloaded update is installed on the way out (Capturo is not started again)
         if self.settings.auto_update {
             updater::install(false, false);
@@ -643,7 +648,7 @@ impl App {
             Ok(r) => {
                 // the thin frame showing what is being recorded (left out of the video)
                 self.rec_frame = crate::winutil::RecFrame::show(r.rect);
-                self.recbar_ready = false;
+                self.recbar_excluded = None;
                 if let Some(w) = r.warning.clone() {
                     self.toast(format!("Gravando sem esse som: {w}"));
                 }
@@ -663,22 +668,58 @@ impl App {
         self.rec_frame = None;
         crate::winutil::hide_now(RECBAR_TITLE);
         tray::set_recording(false);
-        match rec.stop() {
-            Ok(path) => {
-                if let Some(ff) = &self.ffmpeg {
-                    video::make_thumbnail(ff, &path, &gallery::thumb_path_for_video(&path));
-                }
-                self.gallery.invalidate();
-                self.gallery.selected = Some(path.clone());
-                self.toast("Vídeo salvo");
-                // #7: straight into the editor, to cut and choose the format
-                if self.settings.after_video == AfterVideo::Editor {
-                    self.open_video = Some(path);
-                }
+        // Putting the recording together reads and writes the whole sound and video: seconds to
+        // a minute for a long one. On the UI thread that froze the window, the tray icon and the
+        // hotkeys meanwhile (and the editor came only after it); `poll_finishing` takes it on.
+        let (ff, c) = (self.ffmpeg.clone(), ctx.clone());
+        self.finishing.push(std::thread::spawn(move || {
+            let result = rec.stop();
+            if let (Ok(path), Some(ff)) = (&result, &ff) {
+                video::make_thumbnail(ff, path, &gallery::thumb_path_for_video(path));
             }
-            Err(e) => self.toast(e),
-        }
+            c.request_repaint();
+            result
+        }));
         self.restore_main(ctx);
+    }
+
+    /// Recordings stopped earlier that are ready: in the gallery, and in the editor (#7).
+    /// While one is still being put together, a "Finalizando o vídeo…" notice stays up.
+    fn poll_finishing(&mut self, ctx: &Context) {
+        const NOTICE: &str = "Finalizando o vídeo…";
+        if self.finishing.is_empty() {
+            return;
+        }
+        let (done, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.finishing).into_iter().partition(|t| t.is_finished());
+        self.finishing = left;
+        for t in done {
+            match t.join() {
+                Ok(Ok(path)) => {
+                    self.gallery.invalidate();
+                    self.gallery.selected = Some(path.clone());
+                    self.toast("Vídeo salvo");
+                    // #7: straight into the editor, to cut and choose the format
+                    if self.settings.after_video == AfterVideo::Editor {
+                        self.open_video = Some(path);
+                    }
+                }
+                Ok(Err(e)) => self.toast(e),
+                Err(_) => self.toast("A gravação parou com erro."),
+            }
+        }
+        self.toasts.retain(|(m, _)| m != NOTICE);
+        if !self.finishing.is_empty() {
+            // kept fresh, so it does not fade while the work goes on
+            self.toasts.push((NOTICE.to_string(), Instant::now()));
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    /// Waits for the recordings still being put together (leaving now would lose them).
+    fn wait_finishing(&mut self) {
+        for t in std::mem::take(&mut self.finishing) {
+            let _ = t.join();
+        }
     }
 
     fn recording_bar(&mut self, ctx: &Context) {
@@ -759,11 +800,23 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(250));
             },
         );
-        // the bar stays out of the recording (Windows 10 2004 and later)
-        if !self.recbar_ready {
-            if let Some(h) = crate::winutil::thread_window(RECBAR_TITLE) {
-                crate::winutil::exclude_from_capture(h);
-                self.recbar_ready = true;
+        // The bar is left out of the video (Windows 10 2004 and later) only while it is over the
+        // recorded area. A window left out of captures is also missing from what remote access
+        // shows (Área de Trabalho Remota, AnyDesk, RustDesk... all capture the screen): from
+        // there no one could see the bar to stop the recording. Under the area, where it starts
+        // when there is room, it is never in the video anyway; in a Remote Desktop session it
+        // always shows.
+        if let Some(h) = crate::winutil::thread_window(RECBAR_TITLE) {
+            let over = crate::winutil::window_rect(h).map(|b| bar_over_area(b, r)).unwrap_or(true);
+            let exclude = over && !crate::winutil::remote_session();
+            if self.recbar_excluded != Some(exclude) {
+                crate::trace!("recbar excluded={exclude}");
+                if exclude {
+                    crate::winutil::exclude_from_capture(h);
+                } else {
+                    crate::winutil::include_in_capture(h);
+                }
+                self.recbar_excluded = Some(exclude);
             }
         }
         if toggle_pause {
@@ -1771,6 +1824,10 @@ impl eframe::App for App {
                     tray::balloon("O Capturo continua aberto", "Ele fica aqui na bandeja e os atalhos de teclado continuam funcionando. Para sair, clique com o botão direito no ícone > Sair.");
                 }
             } else {
+                if self.recorder.is_some() {
+                    self.stop_recording(ctx);
+                }
+                self.wait_finishing();
                 if self.settings.auto_update {
                     updater::install(false, false);
                 }
@@ -1782,6 +1839,7 @@ impl eframe::App for App {
         let busy = self.editor.is_some()
             || self.video_editor.is_some()
             || self.recorder.is_some()
+            || !self.finishing.is_empty()
             || self.overlay.is_some()
             || !matches!(self.flow, Flow::Idle)
             || self.import_ui.as_ref().map(|i| i.progress.is_some() && i.done.is_none()).unwrap_or(false);
@@ -1841,6 +1899,7 @@ impl eframe::App for App {
         self.run_flow(ctx);
         self.run_overlay(ctx);
         self.recording_bar(ctx);
+        self.poll_finishing(ctx);
 
         if let Some(p) = self.open_video.take() {
             self.open_video_editor(ctx, p);
@@ -1877,6 +1936,11 @@ impl eframe::App for App {
         self.draw_toasts(ctx);
         let _ = Rect::NOTHING;
     }
+}
+
+/// The recording bar (left, top, right, bottom, screen px) covers part of the recorded area.
+fn bar_over_area(bar: [i32; 4], area: IRect) -> bool {
+    bar[0] < area.x + area.w && bar[2] > area.x && bar[1] < area.y + area.h && bar[3] > area.y
 }
 
 /// The global shortcuts in use, for the hints in the tray menu.
@@ -1922,5 +1986,23 @@ fn combo_editor(ui: &mut egui::Ui, c: &mut Combo, global: bool, id: &str) {
     });
     if !c.is_set() {
         *c = Combo::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_over_the_recorded_area() {
+        let area = IRect { x: 300, y: 300, w: 500, h: 300 };
+        // where it starts when there is room: 12 px under the area
+        assert!(!bar_over_area([391, 612, 709, 660], area));
+        // a full-screen recording: inside, near the bottom
+        assert!(bar_over_area([391, 552, 709, 600], area));
+        // dragged half onto the right edge
+        assert!(bar_over_area([700, 400, 1018, 448], area));
+        // touching the edge is not over it
+        assert!(!bar_over_area([800, 400, 1118, 448], area));
     }
 }
