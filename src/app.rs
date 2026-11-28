@@ -1391,6 +1391,8 @@ impl App {
             if self.recorder.is_some() {
                 self.stop_recording(ctx);
             }
+            // a recording still being put together would be lost by the exit below
+            self.wait_finishing();
             if updater::install(true, false) {
                 self.settings.save();
                 tray::remove();
