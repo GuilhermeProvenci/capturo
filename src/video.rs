@@ -20,35 +20,77 @@ fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// FFmpeg from the settings, then PATH, then the folder the original program installs it in.
+/// FFmpeg from the settings, Capturo's own copy (downloaded in the app, ffmpeg_get.rs), then
+/// every place it is usually installed in. None when it is nowhere.
 pub fn find_ffmpeg(custom: &str) -> Option<PathBuf> {
+    ffmpeg_candidates(custom).into_iter().find(|p| p.is_file())
+}
+
+fn ffmpeg_candidates(custom: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
     if !custom.trim().is_empty() {
-        let p = PathBuf::from(custom.trim());
-        if p.is_file() {
-            return Some(p);
-        }
+        v.push(PathBuf::from(custom.trim()));
     }
-    if let Ok(path) = std::env::var("PATH") {
+    v.push(crate::ffmpeg_get::own_path());
+    // PATH as this program got it, then as Windows has it now: a Capturo started before FFmpeg
+    // was installed (it starts with Windows) still has the old PATH
+    let mut paths: Vec<String> = std::env::var("PATH").ok().into_iter().collect();
+    paths.extend(registry_paths());
+    for path in paths {
         for dir in std::env::split_paths(&path) {
-            let p = dir.join("ffmpeg.exe");
-            if p.is_file() {
-                return Some(p);
-            }
+            v.push(dir.join("ffmpeg.exe"));
         }
     }
     if let Some(local) = dirs::data_local_dir() {
-        // winget's links folder (the installer can fetch FFmpeg this way; a program started
-        // right after doesn't see the updated PATH yet), then the original program's copy
-        for p in [
-            local.join("Microsoft").join("WinGet").join("Links").join("ffmpeg.exe"),
-            local.join("Learnpulse").join("Screenpresso").join("FFmpeg").join("ffmpeg.exe"),
-        ] {
-            if p.is_file() {
-                return Some(p);
+        let winget = local.join("Microsoft").join("WinGet");
+        // winget's links folder (the installer fetches FFmpeg this way), and its packages
+        // folder itself for when the link is missing
+        v.push(winget.join("Links").join("ffmpeg.exe"));
+        if let Ok(pkgs) = std::fs::read_dir(winget.join("Packages")) {
+            for pkg in pkgs.flatten().filter(|e| e.file_name().to_string_lossy().to_ascii_lowercase().contains("ffmpeg")) {
+                if let Ok(builds) = std::fs::read_dir(pkg.path()) {
+                    for b in builds.flatten() {
+                        v.push(b.path().join("bin").join("ffmpeg.exe"));
+                    }
+                }
             }
         }
+        // the original program's copy
+        v.push(local.join("Learnpulse").join("Screenpresso").join("FFmpeg").join("ffmpeg.exe"));
     }
-    None
+    for base in [std::env::var("ProgramFiles").ok(), std::env::var("ProgramFiles(x86)").ok()].into_iter().flatten() {
+        v.push(PathBuf::from(&base).join("ffmpeg").join("bin").join("ffmpeg.exe"));
+        v.push(PathBuf::from(&base).join("FFmpeg").join("ffmpeg.exe"));
+    }
+    v.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+    v.push(PathBuf::from(r"C:\ffmpeg\ffmpeg.exe"));
+    v.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"));
+    if let Some(home) = dirs::home_dir() {
+        v.push(home.join("scoop").join("shims").join("ffmpeg.exe"));
+    }
+    v
+}
+
+/// The user's and the machine's PATH as saved in the registry right now.
+fn registry_paths() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+        let read = |root: HKEY, key: &str| -> Option<String> {
+            let key: Vec<u16> = format!("{key}\0").encode_utf16().collect();
+            let val: Vec<u16> = "Path\0".encode_utf16().collect();
+            let mut buf = vec![0u16; 32 * 1024];
+            let mut size = (buf.len() * 2) as u32;
+            // without RRF_NOEXPAND a REG_EXPAND_SZ comes back expanded, as a REG_SZ
+            let r = unsafe { RegGetValueW(root, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as _, &mut size) };
+            (r == 0).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+        };
+        [read(HKEY_CURRENT_USER, "Environment"), read(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")].into_iter().flatten().collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
 }
 
 /// Which sound goes into the recording.
@@ -362,5 +404,13 @@ mod tests {
         let text = "Input #0, mov,mp4 from 'a.mp4':\n  Duration: 00:01:03.58, start: 0.000000, bitrate: 216 kb/s\n";
         assert_eq!(super::parse_duration(text), Some(63.58));
         assert_eq!(super::parse_duration("nothing"), None);
+    }
+
+    #[test]
+    fn path_from_the_registry() {
+        // the machine's PATH always has the Windows folder, with %SystemRoot% expanded
+        let paths = super::registry_paths().join(";").to_ascii_lowercase();
+        assert!(paths.contains("\\windows\\system32"), "{paths}");
+        assert!(!paths.contains("%systemroot%"), "{paths}");
     }
 }

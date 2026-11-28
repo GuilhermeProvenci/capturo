@@ -19,6 +19,7 @@ mod video;
 mod updater;
 mod audio;
 mod winutil;
+mod ffmpeg_get;
 
 use std::path::PathBuf;
 
@@ -28,6 +29,11 @@ fn main() -> eframe::Result<()> {
     // Developer self-test: grab the desktop and record 2 s of video into a folder, then exit.
     if let Some(dir) = args.iter().position(|a| a == "--selftest").and_then(|i| args.get(i + 1)) {
         selftest(PathBuf::from(dir));
+        return Ok(());
+    }
+    // Developer check of the in-app FFmpeg download (use with CAPTURO_PROFILE).
+    if args_has("--get-ffmpeg") {
+        println!("{:?}", ffmpeg_get::download_blocking());
         return Ok(());
     }
     // Regenerates app/assets (icon and installer pictures).

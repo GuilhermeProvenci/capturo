@@ -113,6 +113,9 @@ Filename: "{app}\{#AppExe}"; Parameters: "--set-autostart off"; Flags: runhidden
 [UninstallDelete]
 ; settings only; captures in the person's folders are never touched
 Type: filesandordirs; Name: "{userappdata}\Capturo"
+; the FFmpeg downloaded inside Capturo (when it was not on the computer)
+Type: filesandordirs; Name: "{localappdata}\Capturo\ffmpeg"
+Type: dirifempty; Name: "{localappdata}\Capturo"
 
 [Code]
 var
