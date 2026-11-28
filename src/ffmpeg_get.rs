@@ -158,7 +158,7 @@ fn content_length() -> u64 {
             let (k, v) = l.split_once(':')?;
             k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
         })
-        .last()
+        .next_back()
         .unwrap_or(0)
 }
 

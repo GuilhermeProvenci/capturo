@@ -378,7 +378,7 @@ fn blend_px(dst: &mut [u8], c: Color32, cov: f32) {
 
 pub fn pixmap_from_rgba(img: &RgbaImage) -> Pixmap {
     let mut pm = Pixmap::new(img.width().max(1), img.height().max(1)).expect("pixmap");
-    for (dst, src) in pm.data_mut().chunks_exact_mut(4).zip(img.as_raw().chunks_exact(4)) {
+    for (dst, src) in pm.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(img.as_raw().as_chunks::<4>().0) {
         let a = src[3] as u32;
         dst[0] = ((src[0] as u32 * a + 127) / 255) as u8;
         dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
@@ -390,23 +390,19 @@ pub fn pixmap_from_rgba(img: &RgbaImage) -> Pixmap {
 
 pub fn rgba_from_pixmap(pm: &Pixmap) -> RgbaImage {
     let mut out = Vec::with_capacity(pm.data().len());
-    for px in pm.data().chunks_exact(4) {
+    for px in pm.data().as_chunks::<4>().0 {
+        // premultiplied colour never exceeds alpha, so a transparent pixel is all zeros and
+        // dividing by max(alpha, 1) needs no branch
         let a = px[3] as u32;
-        if a == 0 {
-            out.extend_from_slice(&[0, 0, 0, 0]);
-        } else {
-            out.push(((px[0] as u32 * 255 + a / 2) / a).min(255) as u8);
-            out.push(((px[1] as u32 * 255 + a / 2) / a).min(255) as u8);
-            out.push(((px[2] as u32 * 255 + a / 2) / a).min(255) as u8);
-            out.push(px[3]);
-        }
+        let d = a.max(1);
+        let un = |v: u8| ((v as u32 * 255 + a / 2) / d).min(255) as u8;
+        out.extend_from_slice(&[un(px[0]), un(px[1]), un(px[2]), px[3]]);
     }
     RgbaImage::from_raw(pm.width(), pm.height(), out).expect("image")
 }
 
 fn paint(c: Color32, alpha_mul: f32) -> Paint<'static> {
-    let mut p = Paint::default();
-    p.anti_alias = true;
+    let mut p = Paint { anti_alias: true, ..Default::default() };
     p.set_color_rgba8(c.r(), c.g(), c.b(), (c.a() as f32 * alpha_mul).round().clamp(0.0, 255.0) as u8);
     p
 }

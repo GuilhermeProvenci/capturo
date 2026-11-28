@@ -20,6 +20,8 @@ mod updater;
 mod audio;
 mod winutil;
 mod ffmpeg_get;
+mod media;
+mod video_editor;
 
 use std::path::PathBuf;
 
@@ -29,6 +31,13 @@ fn main() -> eframe::Result<()> {
     // Developer self-test: grab the desktop and record 2 s of video into a folder, then exit.
     if let Some(dir) = args.iter().position(|a| a == "--selftest").and_then(|i| args.get(i + 1)) {
         selftest(PathBuf::from(dir));
+        return Ok(());
+    }
+    // Developer check of the video editor's engine, with timings: `--media-check <video> <dir>`.
+    if let Some(i) = args.iter().position(|a| a == "--media-check") {
+        if let (Some(file), Some(dir)) = (args.get(i + 1), args.get(i + 2)) {
+            media_check(std::path::Path::new(file), std::path::Path::new(dir));
+        }
         return Ok(());
     }
     // Developer check of the in-app FFmpeg download (use with CAPTURO_PROFILE).
@@ -127,6 +136,67 @@ fn args_has(flag: &str) -> bool {
 
 fn run(options: eframe::NativeOptions, screenshot: Option<PathBuf>, start_hidden: bool) -> eframe::Result<()> {
     eframe::run_native(app::TITLE, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot, start_hidden)))))
+}
+
+fn media_check(file: &std::path::Path, dir: &std::path::Path) {
+    use std::time::Instant;
+    let _ = std::fs::create_dir_all(dir);
+    let Some(ff) = video::find_ffmpeg("") else {
+        println!("ffmpeg not found");
+        return;
+    };
+    let t = Instant::now();
+    let info = match media::probe(&ff, file) {
+        Ok(i) => i,
+        Err(e) => {
+            println!("probe: {e}");
+            return;
+        }
+    };
+    println!("probe {:?}: {info:?}", t.elapsed());
+    let size = media::preview_size(&info, [1280, 720]);
+    let t = Instant::now();
+    let f = media::frame_at(&ff, file, info.duration * 0.6, size);
+    println!("frame_at {:?}: {:?}", t.elapsed(), f.map(|i| i.size));
+    let t = Instant::now();
+    let thumbs = media::thumbnails(&ff, file, &info, 16, 54);
+    println!("thumbnails {:?}: {} of {:?}", t.elapsed(), thumbs.len(), thumbs.first().map(|i| i.size));
+    // decoding as fast as it goes (the player paces it to the clock)
+    let ctx = egui::Context::default();
+    let t = Instant::now();
+    let fps = media::player_fps(&info);
+    match media::FrameStream::start(&ff, file, 0.0, size, fps, &ctx) {
+        Ok(s) => {
+            let mut n = 0;
+            let mut last = 0.0;
+            while let Ok(f) = s.rx.recv() {
+                n += 1;
+                last = f.t;
+            }
+            let secs = t.elapsed().as_secs_f64();
+            println!("stream: {n} frames up to t={last:.2}s in {secs:.2}s = {:.0} fps ({:.1}x real time)", n as f64 / secs, info.duration / secs);
+        }
+        Err(e) => println!("stream: {e}"),
+    }
+    let jobs = [
+        ("cuts+crop.mp4", media::Edit { keep: media::keep_ranges(1.0, info.duration - 1.0, &[(4.0, 6.0)]), crop: Some([100, 50, 640, 360]) }, media::Output::Mp4 { quality: media::Quality::Medium, height: Some(240), fps: None, audio: true }),
+        ("clip.gif", media::Edit { keep: vec![(2.0, 6.0)], crop: None }, media::Output::Gif { width: Some(480), fps: 15, looped: true }),
+    ];
+    for (name, edit, out) in jobs {
+        let dest = dir.join(name);
+        let args = media::export_args(&edit, &out, &info, file, &dest);
+        let job = media::Job::default();
+        let est = media::estimate_bytes(&edit, &out, &info, std::fs::metadata(file).map(|m| m.len()).unwrap_or(0));
+        let t = Instant::now();
+        let r = media::run_export(&ff, &args, &dest, media::kept_duration(&edit.keep), &job.progress, &job.cancel);
+        let got = media::probe(&ff, &dest).ok();
+        println!(
+            "export {name} {:?}: {r:?}, {} bytes (estimate {est}), result {:?}",
+            t.elapsed(),
+            std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
+            got.map(|i| (i.duration, i.width, i.height, i.has_audio))
+        );
+    }
 }
 
 fn selftest(dir: PathBuf) {

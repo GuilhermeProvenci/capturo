@@ -44,8 +44,7 @@ pub fn draw_logo(pm: &mut Pixmap, x: f32, y: f32, s: f32, with_tile: bool) {
             pm.fill_path(&p, &hl, FillRule::Winding, Transform::identity(), None);
         }
     }
-    let mut white = Paint::default();
-    white.anti_alias = true;
+    let mut white = Paint { anti_alias: true, ..Default::default() };
     white.set_color_rgba8(255, 255, 255, 255);
     let inset = s * 0.25;
     let arm = s * 0.16;
@@ -143,8 +142,7 @@ fn side_image(w: u32, h: u32, title: &FontArc, body: &FontArc) -> Pixmap {
     pm.fill_rect(full, &gradient(0.0, 0.0, wf * 0.4, hf, rgb(BLUE, 1.0), rgb(VIOLET, 1.0)), Transform::identity(), None);
     for (cx, cy, r, a) in [(wf * 1.1, hf * 0.08, wf * 0.7, 0.10), (wf * -0.2, hf * 0.95, wf * 0.8, 0.08), (wf * 0.9, hf * 0.78, wf * 0.25, 0.07)] {
         if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
-            let mut paint = Paint::default();
-            paint.anti_alias = true;
+            let mut paint = Paint { anti_alias: true, ..Default::default() };
             paint.set_color(Color::from_rgba(1.0, 1.0, 1.0, a).unwrap());
             pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
         }
@@ -153,8 +151,7 @@ fn side_image(w: u32, h: u32, title: &FontArc, body: &FontArc) -> Pixmap {
     let ls = wf * 0.46;
     let (lx, ly) = ((wf - ls) / 2.0, hf * 0.30);
     if let Some(p) = rounded_rect(lx, ly, ls, ls, ls * 0.235) {
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
+        let mut paint = Paint { anti_alias: true, ..Default::default() };
         paint.set_color(Color::from_rgba(1.0, 1.0, 1.0, 0.16).unwrap());
         pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
         paint.set_color(Color::from_rgba(1.0, 1.0, 1.0, 0.35).unwrap());

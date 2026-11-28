@@ -38,7 +38,7 @@ impl OverlayResult {
 
 /// What a drag on the adjustable video area does.
 #[derive(Clone, Copy)]
-enum Grab {
+pub(crate) enum Grab {
     Move,
     /// Edges being dragged: 1 left, 2 right, 4 top, 8 bottom.
     Edges(u8),
@@ -476,7 +476,7 @@ fn grow_to(r: Rect, min: f32, img_w: f32, img_h: f32) -> Rect {
 }
 
 /// Corners and edge middles of the area (points), where the handles are drawn.
-fn handle_points(r: Rect) -> [Pos2; 8] {
+pub(crate) fn handle_points(r: Rect) -> [Pos2; 8] {
     let (l, t, rt, b) = (r.min.x, r.min.y, r.max.x, r.max.y);
     let (cx, cy) = (r.center().x, r.center().y);
     [pos2(l, t), pos2(cx, t), pos2(rt, t), pos2(rt, cy), pos2(rt, b), pos2(cx, b), pos2(l, b), pos2(l, cy)]
@@ -484,7 +484,7 @@ fn handle_points(r: Rect) -> [Pos2; 8] {
 
 /// What a press at `p` (points) grabs: an edge or corner within a few points of the border,
 /// the area itself (to move it), or nothing (outside).
-fn hit_test(r: Rect, p: Pos2) -> Option<Grab> {
+pub(crate) fn hit_test(r: Rect, p: Pos2) -> Option<Grab> {
     const NEAR: f32 = 8.0;
     if !r.expand(NEAR).contains(p) {
         return None;
@@ -510,7 +510,7 @@ fn hit_test(r: Rect, p: Pos2) -> Option<Grab> {
 }
 
 /// The area after dragging by `d` (image px), kept inside the image and not too small.
-fn adjust(g: Grab, a: Rect, d: egui::Vec2, img_w: f32, img_h: f32) -> Rect {
+pub(crate) fn adjust(g: Grab, a: Rect, d: egui::Vec2, img_w: f32, img_h: f32) -> Rect {
     match g {
         Grab::Move => {
             let x = (a.min.x + d.x).clamp(0.0, (img_w - a.width()).max(0.0));

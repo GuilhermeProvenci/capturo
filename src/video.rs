@@ -192,6 +192,9 @@ impl Recorder {
             .args(["-offset_x", &r.x.to_string(), "-offset_y", &r.y.to_string()])
             .args(["-video_size", &format!("{}x{}", r.w, r.h)])
             .args(["-i", "desktop", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"])
+            // a keyframe every 2 s (x264's default is 10 s): the video editor seeks (and
+            // scrubs) from the keyframe before, so this keeps it quick for a slightly bigger file
+            .args(["-g", &(self.fps * 2).to_string()])
             .arg(&video)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -365,7 +368,7 @@ pub fn duration_secs(ffmpeg: &Path, file: &Path) -> Option<f64> {
     parse_duration(&String::from_utf8_lossy(&out.stderr))
 }
 
-fn parse_duration(text: &str) -> Option<f64> {
+pub fn parse_duration(text: &str) -> Option<f64> {
     let at = text.find("Duration: ")? + "Duration: ".len();
     let hms = text[at..].split(',').next()?.trim();
     let mut parts = hms.split(':');
