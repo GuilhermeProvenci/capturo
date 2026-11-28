@@ -7,10 +7,12 @@ use crate::gallery::{self, Gallery, ItemKind};
 use crate::hotkeys::{HotAction, Hotkeys};
 use crate::overlay::{Overlay, OverlayMode, OverlayResult};
 use crate::settings::{AfterCapture, FilenameType, Settings, Theme};
+use crate::shortcuts::{self, Combo, Group};
 use crate::ui_kit::{self, Icon, ACCENT, DANGER};
 use crate::video::{self, Recorder};
 use crate::import;
 use crate::tray::{self, TrayEvent};
+use crate::updater;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -21,6 +23,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub const TITLE: &str = "Capturo";
+const RECBAR_TITLE: &str = "Capturo — gravando";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CaptureMode {
@@ -57,6 +60,10 @@ pub struct App {
     flow: Flow,
     overlay: Option<Overlay>,
     recorder: Option<Recorder>,
+    /// The frame around the area being recorded.
+    rec_frame: Option<crate::winutil::RecFrame>,
+    /// The recording bar was found and left out of the video.
+    recbar_ready: bool,
     hotkeys: Option<Hotkeys>,
     hotkey_error: Option<String>,
     font: FontArc,
@@ -75,6 +82,10 @@ pub struct App {
     import_ui: Option<ImportUi>,
     /// Started with --tray: frames left before hiding (eframe shows the window after its first frame).
     hide_after_frames: u32,
+    /// Going back to the tray after a capture: frames left before hiding the window. The
+    /// selection screen is a child of this window and closes only in a later frame; hidden
+    /// windows run no frames, so hiding at once leaves it frozen on screen (a black screen).
+    to_tray_after_frames: u32,
     theme_checked: Instant,
 }
 
@@ -118,13 +129,14 @@ impl App {
             let _ = std::fs::create_dir_all(&settings.folder);
         }
         let (hotkeys, hotkey_error) = if settings.hotkeys_enabled {
-            match Hotkeys::register(ctx) {
+            match Hotkeys::register(ctx, &settings.shortcuts) {
                 Ok(h) => (Some(h), None),
                 Err(e) => (None, Some(e)),
             }
         } else {
             (None, None)
         };
+        tray::set_menu_keys(menu_keys(&settings));
         let ffmpeg = video::find_ffmpeg(&settings.ffmpeg_path);
         *gallery.ffmpeg.lock().unwrap() = ffmpeg.clone();
         // the notification-area icon (not in check/screenshot runs)
@@ -139,6 +151,11 @@ impl App {
                 if start_hidden {
                     tray::mark_hidden();
                 }
+                // started again by the installer after an automatic update
+                if std::env::args().any(|a| a == "--updated") {
+                    tray::balloon("Capturo atualizado", &format!("Agora na versão {}.", updater::CURRENT));
+                }
+                updater::start(settings.auto_update);
                 Some(rx)
             } else {
                 None
@@ -162,11 +179,14 @@ impl App {
             flow: Flow::Idle,
             overlay: None,
             recorder: None,
+            rec_frame: None,
+            recbar_ready: false,
             hotkeys,
             hotkey_error,
             font,
             toasts: Vec::new(),
-            show_settings: false,
+            // `--demo-settings` (with --screenshot) opens the settings window
+            show_settings: screenshot.is_some() && std::env::args().any(|a| a == "--demo-settings"),
             window_picker: None,
             confirm_delete: None,
             saved_pos: None,
@@ -178,6 +198,7 @@ impl App {
             quitting: false,
             import_ui: None,
             hide_after_frames: if start_hidden { 3 } else { 0 },
+            to_tray_after_frames: 0,
             theme_checked: Instant::now(),
         }
     }
@@ -193,10 +214,12 @@ impl App {
 
     /// Back to how things were before the capture: in the tray, or the window in its place.
     fn back(&mut self, ctx: &Context) {
+        crate::trace!("back from_tray={}", self.from_tray);
         if self.from_tray {
             self.from_tray = false;
             self.saved_pos = None;
-            tray::hide_main();
+            self.to_tray_after_frames = 2;
+            ctx.request_repaint();
         } else {
             self.restore_main(ctx);
         }
@@ -207,6 +230,10 @@ impl App {
         if self.recorder.is_some() {
             self.stop_recording(ctx);
         }
+        // a downloaded update is installed on the way out (Capturo is not started again)
+        if self.settings.auto_update {
+            updater::install(false, false);
+        }
         tray::remove();
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
@@ -214,8 +241,20 @@ impl App {
     // ------------------------------------------------------------------ capture flow
 
     fn start_capture(&mut self, ctx: &Context, mode: CaptureMode) {
+        crate::trace!("start_capture {mode:?} flow_idle={} overlay={}", matches!(self.flow, Flow::Idle), self.overlay.is_some());
         if self.overlay.is_some() || !matches!(self.flow, Flow::Idle) {
             return;
+        }
+        if self.to_tray_after_frames > 0 {
+            // still on its way back to the tray: this capture goes back there too
+            self.to_tray_after_frames = 0;
+            self.from_tray = true;
+        }
+        if tray::is_hidden() {
+            // it went back to the tray earlier in this same frame (right after an Esc): a hidden
+            // window runs no frames, so the capture would never get to the selection
+            tray::wake(true);
+            self.from_tray = true;
         }
         if self.recorder.is_some() {
             if matches!(mode, CaptureMode::Video | CaptureMode::VideoRegion) {
@@ -270,9 +309,12 @@ impl App {
     }
 
     fn restore_main(&mut self, ctx: &Context) {
+        crate::trace!("restore_main");
         self.from_tray = false;
         if tray::is_hidden() {
             tray::wake(false);
+        } else {
+            tray::show_in_taskbar();
         }
         if let Some(p) = self.saved_pos.take() {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
@@ -300,6 +342,7 @@ impl App {
                     return;
                 }
                 self.flow = Flow::Idle;
+                crate::trace!("grab {mode:?}");
                 self.grab(ctx, mode);
             }
         }
@@ -348,20 +391,31 @@ impl App {
                 }
                 None => self.open_overlay(ctx, OverlayMode::Region, desktop),
             },
+            // a video never starts on its own: the area (the whole monitor, or one to drag) is
+            // shown to adjust, with the sound switches, until "Gravar"
             CaptureMode::Video => {
                 let m = desktop.monitor_at(saved_center.0, saved_center.1);
-                let r = IRect { x: m.x + desktop.origin.0, y: m.y + desktop.origin.1, w: m.w, h: m.h };
-                self.start_recording(ctx, r);
+                self.open_overlay(ctx, OverlayMode::VideoRegion, desktop);
+                if let Some(ov) = self.overlay.take() {
+                    self.overlay = Some(ov.with_video(self.settings.video_system_audio, self.settings.video_mic, Some(m)));
+                }
             }
             CaptureMode::Color => self.open_overlay(ctx, OverlayMode::Color, desktop),
-            CaptureMode::VideoRegion => self.open_overlay(ctx, OverlayMode::VideoRegion, desktop),
+            CaptureMode::VideoRegion => {
+                self.open_overlay(ctx, OverlayMode::VideoRegion, desktop);
+                if let Some(ov) = self.overlay.take() {
+                    self.overlay = Some(ov.with_video(self.settings.video_system_audio, self.settings.video_mic, None));
+                }
+            }
             _ => self.open_overlay(ctx, OverlayMode::Region, desktop),
         }
     }
 
     fn open_overlay(&mut self, ctx: &Context, mode: OverlayMode, desktop: Desktop) {
+        crate::trace!("open_overlay");
         let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
-        self.overlay = Some(Overlay::new(mode, desktop, self.settings.magnifier, self.settings.magnifier_grid, ppp));
+        let k = |id: &str| crate::shortcuts::combo(&self.settings.shortcuts, id);
+        self.overlay = Some(Overlay::new(mode, desktop, self.settings.magnifier, self.settings.magnifier_grid, ppp, k("selection_cancel"), k("selection_full")));
     }
 
     fn run_overlay(&mut self, ctx: &Context) {
@@ -369,6 +423,7 @@ impl App {
         match ov.show(ctx) {
             OverlayResult::Pending => {}
             OverlayResult::Cancel => {
+                crate::trace!("overlay cancel");
                 self.overlay = None;
                 self.back(ctx);
             }
@@ -382,16 +437,23 @@ impl App {
             OverlayResult::Region(r) => {
                 let ov = self.overlay.take().expect("overlay");
                 let screen_rect = IRect { x: r.x + ov.desktop.origin.0, y: r.y + ov.desktop.origin.1, w: r.w, h: r.h };
-                if ov.mode == OverlayMode::VideoRegion {
-                    self.start_recording(ctx, screen_rect);
-                } else {
-                    self.settings.last_region = Some([screen_rect.x, screen_rect.y, screen_rect.w, screen_rect.h]);
-                    self.settings.save();
-                    match ov.desktop.crop(r) {
-                        Some(img) => self.finish_image(ctx, img),
-                        None => self.restore_main(ctx),
-                    }
+                self.settings.last_region = Some([screen_rect.x, screen_rect.y, screen_rect.w, screen_rect.h]);
+                self.settings.save();
+                match ov.desktop.crop(r) {
+                    Some(img) => self.finish_image(ctx, img),
+                    None => self.restore_main(ctx),
                 }
+            }
+            OverlayResult::Record { rect, system_audio, mic } => {
+                let ov = self.overlay.take().expect("overlay");
+                let screen_rect = IRect { x: rect.x + ov.desktop.origin.0, y: rect.y + ov.desktop.origin.1, w: rect.w, h: rect.h };
+                // the switches are remembered for the next recording
+                if (self.settings.video_system_audio, self.settings.video_mic) != (system_audio, mic) {
+                    self.settings.video_system_audio = system_audio;
+                    self.settings.video_mic = mic;
+                    self.settings.save();
+                }
+                self.start_recording(ctx, screen_rect, video::Sound { system: system_audio, mic });
             }
         }
     }
@@ -438,14 +500,20 @@ impl App {
         self.window_picker = Some(list);
     }
 
-    fn start_recording(&mut self, ctx: &Context, rect: IRect) {
+    fn start_recording(&mut self, ctx: &Context, rect: IRect, sound: video::Sound) {
         let Some(ff) = self.ffmpeg.clone() else {
             self.restore_main(ctx);
             return;
         };
         let out = self.settings.next_file_name(true);
-        match Recorder::start(&ff, rect, self.settings.video_fps, self.settings.video_mouse, out) {
+        match Recorder::start(&ff, rect, self.settings.video_fps, self.settings.video_mouse, sound, out) {
             Ok(r) => {
+                // the thin frame showing what is being recorded (left out of the video)
+                self.rec_frame = crate::winutil::RecFrame::show(r.rect);
+                self.recbar_ready = false;
+                if let Some(w) = r.warning.clone() {
+                    self.toast(format!("Gravando sem esse som: {w}"));
+                }
                 self.recorder = Some(r);
                 tray::set_recording(true);
                 // keep the main window out of the recording
@@ -459,6 +527,8 @@ impl App {
 
     fn stop_recording(&mut self, ctx: &Context) {
         let Some(rec) = self.recorder.take() else { return };
+        self.rec_frame = None;
+        crate::winutil::hide_now(RECBAR_TITLE);
         tray::set_recording(false);
         match rec.stop() {
             Ok(path) => {
@@ -482,35 +552,69 @@ impl App {
         }
         let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
         let r = rec.rect;
-        let (bw, bh) = (230.0, 46.0);
-        // below the recorded area when there is room, otherwise inside its top-right corner
-        let below = (r.y + r.h) as f32 / ppp + 8.0;
-        let pos = if r.w < 1200 { pos2((r.x as f32 + r.w as f32 / 2.0) / ppp - bw / 2.0, below) } else { pos2((r.x + r.w) as f32 / ppp - bw - 16.0, r.y as f32 / ppp + 16.0) };
+        let (bw, bh) = (318.0, 48.0);
+        // Where the bar starts: centred under the recorded area when there is room on that
+        // screen, otherwise inside it near the bottom. It is left out of the video, so it can
+        // be dragged anywhere (egui keeps the window where it was dragged, as this position
+        // does not change).
+        let screen_bottom = crate::winutil::monitor_bottom(r.x + r.w / 2, r.y + r.h / 2);
+        let below = (r.y + r.h) as f32 / ppp + 12.0;
+        let x = (r.x as f32 + r.w as f32 / 2.0) / ppp - bw / 2.0;
+        let y = if below + bh < screen_bottom as f32 / ppp - 8.0 { below } else { (r.y + r.h) as f32 / ppp - bh - 24.0 };
+        let paused = rec.is_paused();
         let elapsed = rec.elapsed_text();
+        let sound = rec.sound;
         let mut stop = false;
+        let mut toggle_pause = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("capturo-recbar"),
             egui::ViewportBuilder::default()
-                .with_title("Capturo — gravando")
+                .with_title(RECBAR_TITLE)
                 .with_decorations(false)
                 .with_always_on_top()
                 .with_taskbar(false)
                 .with_resizable(false)
-                .with_position(pos)
+                .with_position(pos2(x, y))
                 .with_inner_size(vec2(bw, bh)),
             |ctx, _| {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(Color32::from_rgb(28, 30, 36)).inner_margin(egui::Margin::symmetric(12, 7)))
+                    .frame(egui::Frame::new().fill(Color32::from_rgb(28, 30, 36)).inner_margin(egui::Margin::symmetric(6, 7)))
                     .show(ctx, |ui| {
+                        // the whole bar drags the window, except its buttons
+                        let bg = ui.interact(ui.max_rect(), egui::Id::new("recbar-drag"), Sense::click_and_drag());
+                        if bg.drag_started() {
+                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
                         ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (grip, grip_resp) = ui.allocate_exact_size(vec2(16.0, 30.0), Sense::drag());
+                            ui_kit::draw_icon(ui.painter(), Rect::from_center_size(grip.center(), vec2(16.0, 18.0)), Icon::Grip, Color32::from_white_alpha(110));
+                            if grip_resp.drag_started() {
+                                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                            }
+                            grip_resp.on_hover_cursor(egui::CursorIcon::Grab);
                             let blink = (ctx.input(|i| i.time) * 2.0) as i64 % 2 == 0;
-                            let (dot, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 6.0, if blink { DANGER } else { DANGER.gamma_multiply(0.4) });
-                            ui.label(egui::RichText::new(format!("Gravando  {elapsed}")).color(Color32::WHITE).size(14.0));
+                            let (dot, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                            let dot_color = if paused { Color32::from_rgb(245, 166, 35) } else if blink { DANGER } else { DANGER.gamma_multiply(0.4) };
+                            ui.painter().circle_filled(dot.center(), 6.0, dot_color);
+                            ui.label(egui::RichText::new(elapsed.clone()).color(Color32::WHITE).size(15.0).monospace());
+                            // what sound is going in
+                            for (on, icon, tip) in [(sound.system, Icon::Speaker, "Som do sistema"), (sound.mic, Icon::Mic, "Microfone")] {
+                                let (ir, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                                let c = if on { Color32::from_white_alpha(200) } else { Color32::from_white_alpha(60) };
+                                ui_kit::draw_icon(ui.painter(), ir, icon, c);
+                                if !on {
+                                    ui.painter().line_segment([ir.left_bottom() + vec2(2.0, -2.0), ir.right_top() + vec2(-2.0, 2.0)], Stroke::new(1.6, c));
+                                }
+                                resp.on_hover_text(format!("{tip}: {}", if on { "gravando" } else { "desligado" }));
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let b = egui::Button::new(egui::RichText::new("Parar").color(Color32::WHITE)).fill(DANGER).corner_radius(CornerRadius::same(7));
-                                if ui.add(b).clicked() {
+                                if crate::overlay::bar_button(ui, Icon::Stop, "Parar", Some(DANGER), true).clicked() {
                                     stop = true;
+                                }
+                                let (icon, label) = if paused { (Icon::Play, "Continuar") } else { (Icon::Pause, "Pausar") };
+                                if crate::overlay::bar_button(ui, icon, label, None, true).clicked() {
+                                    toggle_pause = true;
                                 }
                             });
                         });
@@ -518,6 +622,29 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(250));
             },
         );
+        // the bar stays out of the recording (Windows 10 2004 and later)
+        if !self.recbar_ready {
+            if let Some(h) = crate::winutil::thread_window(RECBAR_TITLE) {
+                crate::winutil::exclude_from_capture(h);
+                self.recbar_ready = true;
+            }
+        }
+        if toggle_pause {
+            if let Some(rec) = &mut self.recorder {
+                let res = if rec.is_paused() { rec.resume() } else {
+                    rec.pause();
+                    Ok(())
+                };
+                if let Some(f) = &self.rec_frame {
+                    f.set_color(if rec.is_paused() { crate::winutil::FRAME_PAUSED } else { crate::winutil::FRAME_RECORDING });
+                }
+                if let Err(e) = res {
+                    self.toast(e);
+                    self.stop_recording(ctx);
+                    return;
+                }
+            }
+        }
         if stop {
             self.stop_recording(ctx);
         }
@@ -642,17 +769,28 @@ impl App {
                         ui.label(egui::RichText::new(t).size(11.0).strong().color(pal.muted));
                     };
                     sec(ui, "CAPTURAR IMAGEM");
+                    // the tile's hint: its global shortcut (when there is one), else a description
+                    let keys = global_keys(&self.settings);
+                    let key = |id: &str| keys.iter().find(|(i, _)| *i == id).map(|(_, k)| k.replace(" + ", "+"));
+                    let hint = |id: &str, text: &str| match key(id) {
+                        Some(k) if text.is_empty() => k,
+                        Some(k) => format!("{k} ({text})"),
+                        None if text.is_empty() => "sem atalho".to_string(),
+                        None => text.to_string(),
+                    };
                     let delay = format!("Espera {} s e seleciona", self.settings.delay_secs);
-                    let tiles: [(Icon, &str, &str, CaptureMode); 6] = [
-                        (Icon::Region, "Área da tela", "Print Screen", CaptureMode::Region),
-                        (Icon::Screen, "Tela inteira", "Ctrl+Shift+Alt+Print Screen", CaptureMode::FullScreen),
-                        (Icon::Window, "Janela", "Alt+Print Screen (janela ativa)", CaptureMode::ActiveWindow),
-                        (Icon::LastRegion, "Última área", "Shift+Print Screen", CaptureMode::LastRegion),
-                        (Icon::Timer, "Com atraso", &delay, CaptureMode::Delayed),
-                        (Icon::Picker, "Conta-gotas", "Copia a cor de um ponto", CaptureMode::Color),
+                    let tiles: [(Icon, &str, String, CaptureMode); 6] = [
+                        (Icon::Region, "Área da tela", hint("capture_region", ""), CaptureMode::Region),
+                        (Icon::Screen, "Tela inteira", hint("capture_full", ""), CaptureMode::FullScreen),
+                        (Icon::Window, "Janela", hint("capture_window", "janela ativa"), CaptureMode::ActiveWindow),
+                        (Icon::LastRegion, "Última área", hint("capture_last", ""), CaptureMode::LastRegion),
+                        (Icon::Timer, "Com atraso", key("capture_delayed").unwrap_or(delay), CaptureMode::Delayed),
+                        (Icon::Picker, "Conta-gotas", key("color_picker").unwrap_or_else(|| "Copia a cor de um ponto".into()), CaptureMode::Color),
                     ];
+                    let video = hint("record_video", "");
+                    let video_region = hint("record_video_region", "");
                     for (icon, title, hint, mode) in tiles {
-                        if ui_kit::capture_tile(ui, icon, title, hint, w).clicked() {
+                        if ui_kit::capture_tile(ui, icon, title, &hint, w).clicked() {
                             action = Some(mode);
                         }
                     }
@@ -662,14 +800,14 @@ impl App {
                     ui.add_space(10.0);
                     sec(ui, "GRAVAR VÍDEO");
                     if self.recorder.is_some() {
-                        if ui_kit::capture_tile(ui, Icon::Stop, "Parar gravação", "Ctrl+Print Screen", w).clicked() {
+                        if ui_kit::capture_tile(ui, Icon::Stop, "Parar gravação", &video, w).clicked() {
                             action = Some(CaptureMode::Video);
                         }
                     } else {
-                        if ui_kit::capture_tile(ui, Icon::Video, "Vídeo da tela", "Ctrl+Print Screen", w).clicked() {
+                        if ui_kit::capture_tile(ui, Icon::Video, "Vídeo da tela", &video, w).clicked() {
                             action = Some(CaptureMode::Video);
                         }
-                        if ui_kit::capture_tile(ui, Icon::Region, "Vídeo de uma área", "Ctrl+Shift+Print Screen", w).clicked() {
+                        if ui_kit::capture_tile(ui, Icon::Region, "Vídeo de uma área", &video_region, w).clicked() {
                             action = Some(CaptureMode::VideoRegion);
                         }
                     }
@@ -727,7 +865,7 @@ impl App {
             });
             ui.add_space(8.0);
             if self.gallery.items.is_empty() {
-                empty_state(ui, &pal);
+                empty_state(ui, &pal, &self.settings);
                 return;
             }
             let items = self.gallery.items.clone();
@@ -833,8 +971,12 @@ impl App {
         let mut open = true;
         let mut changed = false;
         let mut retry_hotkeys = false;
+        // a global shortcut (or the on/off switch) changed: register them again
+        let mut keys_changed = false;
         let mut open_import = false;
         let mut autostart: Option<bool> = None;
+        let mut check_update = false;
+        let mut install_update = false;
         egui::Window::new("Configurações")
             .open(&mut open)
             .collapsible(false)
@@ -912,22 +1054,45 @@ impl App {
                     if let Some(err) = &self.hotkey_error {
                         ui.label(egui::RichText::new(format!("Atalhos indisponíveis: {err}")).color(DANGER).size(12.0));
                     }
-                    let bindings: Vec<(String, String, Option<bool>)> = match &self.hotkeys {
-                        Some(h) => h.bindings.iter().map(|b| (b.label.to_string(), b.keys.to_string(), Some(b.ok))).collect(),
-                        None => crate::hotkeys::default_bindings().iter().map(|b| (b.0.to_string(), b.1.to_string(), None)).collect(),
-                    };
-                    egui::Grid::new("hk").num_columns(3).spacing(vec2(14.0, 6.0)).show(ui, |ui| {
-                        for (label, keys, ok) in bindings {
-                            ui.label(label);
-                            ui.label(egui::RichText::new(keys).monospace().size(12.0));
-                            match ok {
-                                Some(true) => ui.label(egui::RichText::new("ativo").size(12.0).color(Color32::from_rgb(34, 150, 80))),
-                                Some(false) => ui.label(egui::RichText::new("em uso por outro programa").size(12.0).color(DANGER)),
-                                None => ui.label(egui::RichText::new("desligado").size(12.0).color(pal.muted)),
-                            };
-                            ui.end_row();
-                        }
-                    });
+                    ui.label(
+                        egui::RichText::new("Ligue Ctrl, Shift, Alt ou Win e escolha a tecla. Os globais funcionam em qualquer programa, mesmo com o Capturo na bandeja.")
+                            .size(12.0)
+                            .color(pal.muted),
+                    );
+                    for group in Group::ALL {
+                        let global = group == Group::Global;
+                        egui::CollapsingHeader::new(group.title()).id_salt(("hk-group", group.title())).default_open(global).show(ui, |ui| {
+                            egui::Grid::new(("hk", group.title())).num_columns(3).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+                                for a in shortcuts::ACTIONS.iter().filter(|a| a.group == group) {
+                                    ui.label(a.label);
+                                    let before = shortcuts::combo(&s.shortcuts, a.id);
+                                    let mut c = before;
+                                    ui.horizontal(|ui| combo_editor(ui, &mut c, global, a.id));
+                                    if c != before {
+                                        shortcuts::set(&mut s.shortcuts, a.id, c);
+                                        changed = true;
+                                        keys_changed |= global;
+                                    }
+                                    let green = Color32::from_rgb(34, 150, 80);
+                                    let (text, color) = if let Some(other) = shortcuts::conflict(&s.shortcuts, a.id) {
+                                        (format!("igual a \u{201c}{}\u{201d}", other.label), DANGER)
+                                    } else if !c.is_set() {
+                                        ("sem atalho".to_string(), pal.muted)
+                                    } else if !global {
+                                        (String::new(), pal.muted)
+                                    } else {
+                                        match &self.hotkeys {
+                                            Some(h) if h.failed(a.id) => ("em uso por outro programa".to_string(), DANGER),
+                                            Some(_) => ("ativo".to_string(), green),
+                                            None => ("desligado".to_string(), pal.muted),
+                                        }
+                                    };
+                                    ui.label(egui::RichText::new(text).size(12.0).color(color));
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    }
                     let any_failed = self.hotkeys.as_ref().map(|h| h.bindings.iter().any(|b| !b.ok)).unwrap_or(false);
                     if any_failed {
                         ui.label(egui::RichText::new("Se o Screenpresso estiver aberto, ele fica com as teclas Print Screen. Feche-o (inclusive na bandeja) e clique abaixo.").size(12.0).color(pal.muted));
@@ -935,7 +1100,15 @@ impl App {
                             retry_hotkeys = true;
                         }
                     }
-                    changed |= ui.checkbox(&mut s.hotkeys_enabled, "Usar atalhos globais (vale ao reabrir o programa)").changed();
+                    if !s.shortcuts.is_empty() && ui.button("Voltar aos atalhos padrão").clicked() {
+                        s.shortcuts.clear();
+                        changed = true;
+                        keys_changed = true;
+                    }
+                    if ui.checkbox(&mut s.hotkeys_enabled, "Usar atalhos globais").changed() {
+                        changed = true;
+                        keys_changed = true;
+                    }
 
                     heading(ui, &pal, "Bandeja do Windows");
                     changed |= ui.checkbox(&mut s.close_to_tray, "Ao fechar a janela, continuar rodando na bandeja (perto do relógio)").changed();
@@ -962,25 +1135,79 @@ impl App {
                     if changed {
                         s.dark_mode = s.theme.is_dark();
                     }
+
+                    heading(ui, &pal, "Atualizações");
+                    ui.label(egui::RichText::new(format!("Versão instalada: {}", updater::CURRENT)).size(12.5).color(pal.muted));
+                    if ui.checkbox(&mut s.auto_update, "Atualizar automaticamente (novas versões do GitHub)").changed() {
+                        changed = true;
+                        updater::set_auto(s.auto_update);
+                    }
+                    let status = updater::status();
+                    let (text, color) = match &status {
+                        updater::Status::Idle => (String::new(), pal.muted),
+                        updater::Status::NotInstalled => ("Este Capturo não foi instalado pelo instalador, então não se atualiza.".into(), pal.muted),
+                        updater::Status::Checking => ("Procurando…".into(), pal.muted),
+                        updater::Status::UpToDate => ("Você já tem a versão mais nova.".into(), Color32::from_rgb(34, 150, 80)),
+                        updater::Status::Downloading(v) => (format!("Baixando a versão {v}…"), pal.muted),
+                        updater::Status::Ready(v) => (format!("Versão {v} pronta para instalar."), ACCENT),
+                        updater::Status::Failed(e) => (format!("Não deu para atualizar: {e}"), DANGER),
+                    };
+                    if !text.is_empty() {
+                        ui.label(egui::RichText::new(text).size(12.0).color(color));
+                    }
+                    let working = matches!(status, updater::Status::Checking | updater::Status::Downloading(_));
+                    ui.horizontal(|ui| {
+                        if !matches!(status, updater::Status::NotInstalled)
+                            && ui.add_enabled(!working, egui::Button::new("Procurar atualização agora")).clicked()
+                        {
+                            check_update = true;
+                        }
+                        if matches!(status, updater::Status::Ready(_)) && ui.button("Instalar e reiniciar o Capturo").clicked() {
+                            install_update = true;
+                        }
+                    });
+                    if working {
+                        ui.ctx().request_repaint_after(Duration::from_millis(400));
+                    }
                 });
             });
+        if check_update {
+            updater::check_now();
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
+        if install_update {
+            if self.recorder.is_some() {
+                self.stop_recording(ctx);
+            }
+            if updater::install(true, false) {
+                self.settings.save();
+                tray::remove();
+                std::process::exit(0);
+            }
+            self.toast("Não foi possível iniciar o instalador.");
+        }
         if let Some(on) = autostart {
             tray::set_autostart(on);
         }
         if open_import {
             self.import_ui = Some(ImportUi::new());
         }
-        if retry_hotkeys {
+        if retry_hotkeys || keys_changed {
             self.hotkeys = None; // drop the old manager first
-            match Hotkeys::register(ctx) {
-                Ok(h) => {
-                    let ok = h.bindings.iter().filter(|b| b.ok).count();
-                    let total = h.bindings.len();
-                    self.hotkeys = Some(h);
-                    self.hotkey_error = None;
-                    self.toast(format!("{ok} de {total} atalhos ativos"));
+            self.hotkey_error = None;
+            tray::set_menu_keys(menu_keys(&self.settings));
+            if self.settings.hotkeys_enabled && self.shot.is_none() {
+                match Hotkeys::register(ctx, &self.settings.shortcuts) {
+                    Ok(h) => {
+                        let ok = h.bindings.iter().filter(|b| b.ok).count();
+                        let total = h.bindings.len();
+                        self.hotkeys = Some(h);
+                        if retry_hotkeys || ok < total {
+                            self.toast(format!("{ok} de {total} atalhos ativos"));
+                        }
+                    }
+                    Err(e) => self.hotkey_error = Some(e),
                 }
-                Err(e) => self.hotkey_error = Some(e),
             }
         }
         if changed && self.shot.is_none() {
@@ -1269,7 +1496,7 @@ fn heading(ui: &mut egui::Ui, pal: &ui_kit::Palette, t: &str) {
     ui.painter().rect_filled(r, 0.0, pal.border);
 }
 
-fn empty_state(ui: &mut egui::Ui, pal: &ui_kit::Palette) {
+fn empty_state(ui: &mut egui::Ui, pal: &ui_kit::Palette, settings: &Settings) {
     ui.add_space(60.0);
     ui.vertical_centered(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(84.0, 84.0), Sense::hover());
@@ -1277,7 +1504,11 @@ fn empty_state(ui: &mut egui::Ui, pal: &ui_kit::Palette) {
         ui_kit::draw_icon(ui.painter(), r.shrink(22.0), Icon::Region, ACCENT);
         ui.add_space(12.0);
         ui.label(egui::RichText::new("Nenhuma captura ainda").size(18.0).strong());
-        ui.label(egui::RichText::new("Pressione Print Screen em qualquer lugar, ou escolha um modo à esquerda.").color(pal.muted));
+        let text = match global_keys(settings).into_iter().find(|(id, _)| *id == "capture_region") {
+            Some((_, k)) => format!("Pressione {k} em qualquer lugar, ou escolha um modo à esquerda."),
+            None => "Escolha um modo de captura à esquerda.".to_string(),
+        };
+        ui.label(egui::RichText::new(text).color(pal.muted));
         ui.label(egui::RichText::new("Você também pode arrastar imagens para cá.").color(pal.muted));
     });
 }
@@ -1313,6 +1544,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        crate::trace!("frame hidden={} overlay={}", tray::is_hidden(), self.overlay.is_some());
         // "Seguir o Windows" re-reads Windows' choice every couple of seconds
         if self.theme_checked.elapsed() > Duration::from_secs(2) || self.applied_dark.is_none() {
             self.theme_checked = Instant::now();
@@ -1334,6 +1566,14 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        if self.to_tray_after_frames > 0 {
+            self.to_tray_after_frames -= 1;
+            if self.to_tray_after_frames == 0 {
+                tray::hide_main();
+            } else {
+                ctx.request_repaint();
+            }
+        }
 
         // brought out of the tray, off screen, by a hotkey or the tray menu: remember where
         // the window belongs so it comes back there (or goes back to the tray) afterwards
@@ -1351,10 +1591,26 @@ impl eframe::App for App {
                 if !self.settings.tray_hint_shown {
                     self.settings.tray_hint_shown = true;
                     self.settings.save();
-                    tray::balloon("O Capturo continua aberto", "Ele fica aqui na bandeja e o Print Screen continua funcionando. Para sair, clique com o botão direito no ícone > Sair.");
+                    tray::balloon("O Capturo continua aberto", "Ele fica aqui na bandeja e os atalhos de teclado continuam funcionando. Para sair, clique com o botão direito no ícone > Sair.");
                 }
             } else {
+                if self.settings.auto_update {
+                    updater::install(false, false);
+                }
                 tray::remove();
+            }
+        }
+
+        // an update is installed only while nothing the person is doing would be cut short
+        let busy = self.editor.is_some()
+            || self.recorder.is_some()
+            || self.overlay.is_some()
+            || !matches!(self.flow, Flow::Idle)
+            || self.import_ui.as_ref().map(|i| i.progress.is_some() && i.done.is_none()).unwrap_or(false);
+        updater::set_busy(busy);
+        if let Some(v) = updater::take_announce() {
+            if !tray::is_hidden() {
+                self.toast(format!("Versão {v} baixada: ela é instalada quando o Capturo for para a bandeja."));
             }
         }
 
@@ -1429,5 +1685,51 @@ impl eframe::App for App {
         self.modals(ctx);
         self.draw_toasts(ctx);
         let _ = Rect::NOTHING;
+    }
+}
+
+/// The global shortcuts in use, for the hints in the tray menu.
+fn menu_keys(settings: &Settings) -> Vec<(&'static str, String)> {
+    if !settings.hotkeys_enabled {
+        return Vec::new();
+    }
+    global_keys(settings)
+}
+
+/// The global shortcuts as configured (on or off), for the hints in the window.
+fn global_keys(settings: &Settings) -> Vec<(&'static str, String)> {
+    shortcuts::ACTIONS
+        .iter()
+        .filter(|a| a.group == Group::Global)
+        .map(|a| (a.id, shortcuts::combo(&settings.shortcuts, a.id)))
+        .filter(|(_, c)| c.is_set())
+        .map(|(id, c)| (id, c.label()))
+        .collect()
+}
+
+/// Ctrl / Shift / Alt / Win switches and the key list, for one shortcut in the settings.
+fn combo_editor(ui: &mut egui::Ui, c: &mut Combo, global: bool, id: &str) {
+    ui.spacing_mut().item_spacing.x = 3.0;
+    ui.add_enabled_ui(c.is_set(), |ui| {
+        ui.toggle_value(&mut c.ctrl, "Ctrl");
+        ui.toggle_value(&mut c.shift, "Shift");
+        ui.toggle_value(&mut c.alt, "Alt");
+        if global {
+            ui.toggle_value(&mut c.win, "Win");
+        }
+    });
+    let keys = shortcuts::keys();
+    let text = c.key.map(|i| keys[i].label.clone()).unwrap_or_else(|| "nenhuma".into());
+    egui::ComboBox::from_id_salt(("hk-key", id)).selected_text(text).width(110.0).height(320.0).show_ui(ui, |ui| {
+        ui.selectable_value(&mut c.key, None, "nenhuma");
+        for (i, k) in keys.iter().enumerate() {
+            // keys Windows hands to programs only as system-wide hotkeys
+            if global || k.egui.is_some() {
+                ui.selectable_value(&mut c.key, Some(i), k.label.as_str());
+            }
+        }
+    });
+    if !c.is_set() {
+        *c = Combo::default();
     }
 }

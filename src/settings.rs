@@ -2,6 +2,7 @@
 //! settings constructors).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,6 +69,9 @@ pub struct Settings {
     pub video_fps: u32,
     pub video_mouse: bool,
     pub ffmpeg_path: String,
+    /// Record the computer's sound / the microphone (the switches on the video selection).
+    pub video_system_audio: bool,
+    pub video_mic: bool,
     pub last_region: Option<[i32; 4]>,
     pub file_ext: String,
     pub jpeg_quality: u8,
@@ -83,6 +87,11 @@ pub struct Settings {
     pub close_to_tray: bool,
     pub start_with_windows: bool,
     pub tray_hint_shown: bool,
+    /// Keyboard shortcuts the user changed (action id -> "Ctrl+Shift+PrintScreen", "" for
+    /// none); the others keep their defaults (shortcuts.rs).
+    pub shortcuts: BTreeMap<String, String>,
+    /// Looks for new versions in the GitHub releases and installs them (updater.rs).
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -97,6 +106,8 @@ impl Default for Settings {
             video_fps: 24,     // videoFps = 24
             video_mouse: true, // videoCaptureMouse = 1
             ffmpeg_path: String::new(),
+            video_system_audio: true,
+            video_mic: false,
             last_region: None,
             file_ext: "png".into(), // screenshotDefaultExt = ".png"
             jpeg_quality: 90,       // screenshotQuality = 90
@@ -110,6 +121,8 @@ impl Default for Settings {
             close_to_tray: true,
             start_with_windows: false,
             tray_hint_shown: false,
+            shortcuts: BTreeMap::new(),
+            auto_update: true,
         }
     }
 }
@@ -124,8 +137,30 @@ pub fn default_folder() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("Capturo"))
 }
 
+/// `CAPTURO_PROFILE=<folder>`: a separate Capturo (its own settings file, single-instance
+/// lock and tray icon), so automated tests can run next to the one in use.
+pub fn profile() -> Option<PathBuf> {
+    std::env::var_os("CAPTURO_PROFILE").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Added to the names Windows sees (lock, tray window class): empty for the normal program.
+pub fn instance_suffix() -> String {
+    use std::hash::{Hash, Hasher};
+    match profile() {
+        Some(p) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            p.hash(&mut h);
+            format!("-{:016x}", h.finish())
+        }
+        None => String::new(),
+    }
+}
+
 fn settings_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("Capturo").join("settings.json"))
+    match profile() {
+        Some(p) => Some(p.join("settings.json")),
+        None => dirs::config_dir().map(|d| d.join("Capturo").join("settings.json")),
+    }
 }
 
 impl Settings {

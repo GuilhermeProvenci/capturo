@@ -35,6 +35,26 @@ pub const OFFSCREEN: i32 = -30000;
 
 static WOKE_OFFSCREEN: AtomicBool = AtomicBool::new(false);
 
+/// The shortcut shown next to each menu item (action id -> "Ctrl + Print Screen").
+static MENU_KEYS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+
+/// Called with the user's shortcuts at start and whenever they change.
+pub fn set_menu_keys(keys: Vec<(&'static str, String)>) {
+    *MENU_KEYS.lock().unwrap() = keys;
+}
+
+fn menu_key(id: &str) -> Option<String> {
+    MENU_KEYS.lock().unwrap().iter().find(|(i, _)| *i == id).map(|(_, k)| k.clone())
+}
+
+/// "Capturar área" and its shortcut, as a menu item text.
+fn menu_text(label: &str, id: &str) -> String {
+    match menu_key(id) {
+        Some(k) => format!("{label}\t{k}"),
+        None => label.to_string(),
+    }
+}
+
 /// True once after the window was brought out of the tray, off screen, to run a capture.
 pub fn take_woke_offscreen() -> bool {
     WOKE_OFFSCREEN.swap(false, Ordering::SeqCst)
@@ -67,7 +87,7 @@ mod win {
     use super::*;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, RedrawWindow, RDW_INTERNALPAINT};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -111,7 +131,11 @@ mod win {
         d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         d.uCallbackMessage = WM_TRAY;
         d.hIcon = ICON.load(Ordering::SeqCst) as _;
-        copy_into(&mut d.szTip, "Capturo — Print Screen para capturar");
+        let tip = match super::menu_key("capture_region") {
+            Some(k) => format!("Capturo — {k} para capturar"),
+            None => "Capturo".to_string(),
+        };
+        copy_into(&mut d.szTip, &tip);
         unsafe { Shell_NotifyIconW(NIM_ADD, &d) };
     }
 
@@ -158,18 +182,18 @@ mod win {
             };
             item(ID_OPEN, "Abrir o Capturo");
             AppendMenuW(m, MF_SEPARATOR, 0, null_mut());
-            item(ID_REGION, "Capturar área\tPrint Screen");
-            item(ID_SCREEN, "Capturar tela inteira");
-            item(ID_WINDOW, "Capturar janela");
-            item(ID_LAST, "Capturar a última área\tShift+Print Screen");
-            item(ID_DELAY, "Capturar com atraso");
-            item(ID_COLOR, "Conta-gotas");
+            item(ID_REGION, &super::menu_text("Capturar área", "capture_region"));
+            item(ID_SCREEN, &super::menu_text("Capturar tela inteira", "capture_full"));
+            item(ID_WINDOW, &super::menu_text("Capturar janela", "capture_window"));
+            item(ID_LAST, &super::menu_text("Capturar a última área", "capture_last"));
+            item(ID_DELAY, &super::menu_text("Capturar com atraso", "capture_delayed"));
+            item(ID_COLOR, &super::menu_text("Conta-gotas", "color_picker"));
             AppendMenuW(m, MF_SEPARATOR, 0, null_mut());
             if recording {
-                item(ID_VIDEO, "Parar a gravação\tCtrl+Print Screen");
+                item(ID_VIDEO, &super::menu_text("Parar a gravação", "record_video"));
             } else {
-                item(ID_VIDEO, "Gravar vídeo da tela\tCtrl+Print Screen");
-                item(ID_VIDEO_REGION, "Gravar vídeo de uma área");
+                item(ID_VIDEO, &super::menu_text("Gravar vídeo da tela", "record_video"));
+                item(ID_VIDEO_REGION, &super::menu_text("Gravar vídeo de uma área", "record_video_region"));
             }
             AppendMenuW(m, MF_SEPARATOR, 0, null_mut());
             item(ID_SETTINGS, "Configurações…");
@@ -221,7 +245,7 @@ mod win {
 
     pub fn create() -> isize {
         unsafe {
-            let class = wide("CapturoTrayWindow");
+            let class = wide(&format!("CapturoTrayWindow{}", crate::settings::instance_suffix()));
             let hinst = GetModuleHandleW(null_mut());
             let wc = WNDCLASSW {
                 style: 0,
@@ -279,8 +303,31 @@ mod win {
         (pos.0 > OFFSCREEN / 2).then_some(pos)
     }
 
+    /// With WS_EX_TOOLWINDOW the window has no taskbar button. Windows reads the style when
+    /// the window is shown, so a visible window is hidden and shown again.
+    pub fn set_taskbar(hwnd: HWND, on: bool) {
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let tool = WS_EX_TOOLWINDOW as isize;
+            let new = if on { ex & !tool } else { ex | tool };
+            if new == ex {
+                return;
+            }
+            let visible = IsWindowVisible(hwnd) != 0;
+            if visible {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+            if visible {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
     pub fn show(main: isize, offscreen: bool, home: Option<(i32, i32)>) {
         let hwnd = main as HWND;
+        // a capture started from the tray runs with no taskbar button (as Screenpresso)
+        set_taskbar(hwnd, !offscreen);
         unsafe {
             let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
             if offscreen {
@@ -297,10 +344,15 @@ mod win {
                 }
                 SetForegroundWindow(hwnd);
             }
+            // A repaint the app asked for while the window was hidden never arrived (Windows
+            // sends no WM_PAINT to hidden windows) and egui still waits for it, ignoring new
+            // requests: without this the window stays frozen until it gets some input.
+            RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INTERNALPAINT);
         }
     }
 
     pub fn foreground(main: isize) {
+        set_taskbar(main as HWND, true);
         unsafe {
             let hwnd = main as HWND;
             if IsIconic(hwnd) != 0 {
@@ -344,6 +396,7 @@ pub fn dispatch(ev: TrayEvent) {
 /// Makes the app run frames again. `for_capture` keeps the window off screen.
 pub fn wake(for_capture: bool) {
     let Some(s) = SHARED.get() else { return };
+    crate::trace!("tray wake for_capture={for_capture} hidden={}", s.hidden.load(Ordering::SeqCst));
     let main = s.main.load(Ordering::SeqCst);
     #[cfg(windows)]
     {
@@ -360,9 +413,19 @@ pub fn wake(for_capture: bool) {
     s.ctx.request_repaint();
 }
 
+/// Gives the main window its taskbar button back (after a capture from the tray that ends
+/// with the window on screen).
+pub fn show_in_taskbar() {
+    #[cfg(windows)]
+    if let Some(s) = SHARED.get() {
+        win::set_taskbar(s.main.load(Ordering::SeqCst) as _, true);
+    }
+}
+
 /// Hides the main window; the app keeps running in the tray.
 pub fn hide_main() {
     let Some(s) = SHARED.get() else { return };
+    crate::trace!("tray hide_main");
     #[cfg(windows)]
     {
         if let Some(pos) = win::hide(s.main.load(Ordering::SeqCst)) {
@@ -390,7 +453,7 @@ pub fn remove() {
 /// Start with Windows: a Run entry under the current user, starting in the tray.
 pub fn set_autostart(on: bool) {
     #[cfg(windows)]
-    {
+    if crate::settings::profile().is_none() {
         use std::os::windows::process::CommandExt;
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         let mut cmd = std::process::Command::new("reg");

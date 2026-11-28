@@ -1,0 +1,90 @@
+# Compila o Capturo, roda os testes e gera o instalador (Inno Setup).
+# - Pull request / push na main: o instalador fica nos artefatos da execução (aba Actions).
+# - Tag "v<versão>" (igual à do Cargo.toml): cria a release com o instalador, ou troca o
+#   instalador de uma release que já existe.
+name: Instalador
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  INNO_VERSION: "6.7.4"
+  INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+  INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+
+jobs:
+  instalador:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Cache do Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Testes
+        run: cargo test --release --locked
+
+      # Os testes de desktop (tests/desktop.rs) não rodam aqui: o runner do GitHub não tem
+      # uma área de trabalho onde a janela do Capturo apareça. Rode-os no seu Windows.
+
+      - name: Inno Setup ${{ env.INNO_VERSION }}
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP "innosetup.exe"
+          Invoke-WebRequest $env:INNO_URL -OutFile $setup
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash
+          if ($hash -ne $env:INNO_SHA256) { throw "hash do Inno Setup não confere: $hash" }
+          Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/ALLUSERS" -Wait
+
+      - name: Gerar o instalador
+        shell: pwsh
+        run: ./installer/build-installer.ps1
+
+      - name: Versão
+        id: versao
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          "versao=$v" >> $env:GITHUB_OUTPUT
+          if ($env:GITHUB_REF -like "refs/tags/v*" -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "a tag $env:GITHUB_REF_NAME não bate com a versão do Cargo.toml ($v)"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Capturo-Setup-${{ steps.versao.outputs.versao }}
+          path: dist/Capturo-Setup-*.exe
+          if-no-files-found: error
+
+      - name: Publicar a release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $setup = "dist/Capturo-Setup-${{ steps.versao.outputs.versao }}.exe"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $setup --clobber
+          } else {
+            gh release create $tag $setup --title "Capturo ${{ steps.versao.outputs.versao }}" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "falha ao publicar a release" }

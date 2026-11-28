@@ -9,15 +9,21 @@ mod gallery;
 mod hotkeys;
 mod import;
 mod overlay;
+mod trace;
 mod tray;
 mod render;
 mod settings;
+mod shortcuts;
 mod ui_kit;
 mod video;
+mod updater;
+mod audio;
+mod winutil;
 
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
+    trace::init();
     let args: Vec<String> = std::env::args().collect();
     // Developer self-test: grab the desktop and record 2 s of video into a folder, then exit.
     if let Some(dir) = args.iter().position(|a| a == "--selftest").and_then(|i| args.get(i + 1)) {
@@ -94,10 +100,10 @@ fn single_instance() -> bool {
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
         use windows_sys::Win32::System::Threading::CreateMutexW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_APP, WM_LBUTTONUP};
-        let name: Vec<u16> = "CapturoAppMutex\0".encode_utf16().collect();
+        let name: Vec<u16> = format!("CapturoAppMutex{}\0", settings::instance_suffix()).encode_utf16().collect();
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            let class: Vec<u16> = "CapturoTrayWindow\0".encode_utf16().collect();
+            let class: Vec<u16> = format!("CapturoTrayWindow{}\0", settings::instance_suffix()).encode_utf16().collect();
             let tray = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
             if !tray.is_null() {
                 unsafe { SendMessageW(tray, WM_APP + 1, 1, WM_LBUTTONUP as isize) };
@@ -158,11 +164,23 @@ fn selftest(dir: PathBuf) {
         Some(ff) => {
             println!("ffmpeg: {}", ff.display());
             let out = dir.join("video.mp4");
-            match video::Recorder::start(&ff, capture::IRect { x: 0, y: 0, w: 641, h: 481 }, 24, true, out.clone()) {
-                Ok(rec) => {
+            let sound = video::Sound { system: args_has("--with-sound"), mic: false };
+            match video::Recorder::start(&ff, capture::IRect { x: 0, y: 0, w: 641, h: 481 }, 24, true, sound, out.clone()) {
+                Ok(mut rec) => {
+                    if let Some(w) = &rec.warning {
+                        println!("sound: {w}");
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(2));
+                    // `--with-pause`: 1 s paused, then 2 s more (the video should be ~4 s)
+                    if args_has("--with-pause") {
+                        rec.pause();
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        println!("resume: {:?}", rec.resume());
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                    println!("elapsed: {:.1}s", rec.elapsed().as_secs_f32());
                     let res = rec.stop();
-                    println!("video: {:?} {} bytes", res, std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0));
+                    println!("video: {:?} {} bytes, {:?} s", res, std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0), video::duration_secs(&ff, &out));
                     video::make_thumbnail(&ff, &out, &dir.join("thumb.png"));
                     println!("thumb exists: {}", dir.join("thumb.png").exists());
                 }

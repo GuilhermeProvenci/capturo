@@ -53,20 +53,21 @@ impl Tool {
             Tool::Crop => "Recortar",
         }
     }
-    pub fn key(self) -> &'static str {
+    /// Its keyboard shortcut's id (shortcuts.rs).
+    pub fn shortcut(self) -> &'static str {
         match self {
-            Tool::Select => "V",
-            Tool::Arrow => "A",
-            Tool::Line => "L",
-            Tool::Rect => "R",
-            Tool::Ellipse => "E",
-            Tool::Text => "T",
-            Tool::Number => "N",
-            Tool::Highlight => "H",
-            Tool::Blur => "B",
-            Tool::Pen => "P",
-            Tool::Magnifier => "M",
-            Tool::Crop => "C",
+            Tool::Select => "tool_select",
+            Tool::Arrow => "tool_arrow",
+            Tool::Line => "tool_line",
+            Tool::Rect => "tool_rect",
+            Tool::Ellipse => "tool_ellipse",
+            Tool::Text => "tool_text",
+            Tool::Number => "tool_number",
+            Tool::Highlight => "tool_highlight",
+            Tool::Blur => "tool_blur",
+            Tool::Pen => "tool_pen",
+            Tool::Magnifier => "tool_magnifier",
+            Tool::Crop => "tool_crop",
         }
     }
 }
