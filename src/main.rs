@@ -17,6 +17,8 @@ mod shortcuts;
 mod ui_kit;
 mod video;
 mod updater;
+mod audio;
+mod winutil;
 
 use std::path::PathBuf;
 
@@ -162,11 +164,23 @@ fn selftest(dir: PathBuf) {
         Some(ff) => {
             println!("ffmpeg: {}", ff.display());
             let out = dir.join("video.mp4");
-            match video::Recorder::start(&ff, capture::IRect { x: 0, y: 0, w: 641, h: 481 }, 24, true, out.clone()) {
-                Ok(rec) => {
+            let sound = video::Sound { system: args_has("--with-sound"), mic: false };
+            match video::Recorder::start(&ff, capture::IRect { x: 0, y: 0, w: 641, h: 481 }, 24, true, sound, out.clone()) {
+                Ok(mut rec) => {
+                    if let Some(w) = &rec.warning {
+                        println!("sound: {w}");
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(2));
+                    // `--with-pause`: 1 s paused, then 2 s more (the video should be ~4 s)
+                    if args_has("--with-pause") {
+                        rec.pause();
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        println!("resume: {:?}", rec.resume());
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                    println!("elapsed: {:.1}s", rec.elapsed().as_secs_f32());
                     let res = rec.stop();
-                    println!("video: {:?} {} bytes", res, std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0));
+                    println!("video: {:?} {} bytes, {:?} s", res, std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0), video::duration_secs(&ff, &out));
                     video::make_thumbnail(&ff, &out, &dir.join("thumb.png"));
                     println!("thumb exists: {}", dir.join("thumb.png").exists());
                 }

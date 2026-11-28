@@ -117,6 +117,12 @@ pub enum Icon {
     Minus,
     Frame,
     Resize,
+    Record,
+    Pause,
+    Speaker,
+    Mic,
+    Close,
+    Grip,
 }
 
 pub fn draw_icon(p: &Painter, r: Rect, icon: Icon, c: Color32) {
@@ -292,6 +298,49 @@ pub fn draw_icon(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.rect_stroke(Rect::from_min_max(at(0.0, 0.4), at(0.6, 1.0)), CornerRadius::same(1), s, StrokeKind::Middle);
             p.add(poly(vec![at(0.45, 0.0), at(1.0, 0.0), at(1.0, 0.55)]));
             p.line_segment([at(1.0, 0.0), at(0.55, 0.45)], s);
+        }
+        Icon::Record => {
+            p.circle_filled(m.center(), m.width() * 0.4, c);
+        }
+        Icon::Pause => {
+            p.rect_filled(Rect::from_min_max(at(0.18, 0.1), at(0.4, 0.9)), 1.5, c);
+            p.rect_filled(Rect::from_min_max(at(0.6, 0.1), at(0.82, 0.9)), 1.5, c);
+        }
+        Icon::Speaker => {
+            p.add(Shape::convex_polygon(vec![at(0.0, 0.35), at(0.22, 0.35), at(0.5, 0.08), at(0.5, 0.92), at(0.22, 0.65), at(0.0, 0.65)], c, Stroke::NONE));
+            let arc = |r: f32| -> Vec<Pos2> {
+                (0..=10)
+                    .map(|i| {
+                        let a = -0.9 + 1.8 * i as f32 / 10.0;
+                        at(0.5 + r * a.cos(), 0.5 + r * a.sin())
+                    })
+                    .collect()
+            };
+            p.add(poly(arc(0.22)));
+            p.add(poly(arc(0.42)));
+        }
+        Icon::Mic => {
+            p.rect_filled(Rect::from_min_max(at(0.34, 0.0), at(0.66, 0.6)), CornerRadius::same(5), c);
+            let pts: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI * i as f32 / 12.0;
+                    at(0.5 + 0.3 * a.cos(), 0.42 + 0.3 * a.sin())
+                })
+                .collect();
+            p.add(poly(pts));
+            p.line_segment([at(0.5, 0.72), at(0.5, 0.95)], s);
+            p.line_segment([at(0.32, 0.97), at(0.68, 0.97)], s);
+        }
+        Icon::Close => {
+            p.line_segment([at(0.15, 0.15), at(0.85, 0.85)], s);
+            p.line_segment([at(0.85, 0.15), at(0.15, 0.85)], s);
+        }
+        Icon::Grip => {
+            for i in 0..3 {
+                for j in 0..2 {
+                    p.circle_filled(at(0.32 + j as f32 * 0.36, 0.15 + i as f32 * 0.35), 1.6, c);
+                }
+            }
         }
     }
 }

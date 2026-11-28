@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub const TITLE: &str = "Capturo";
+const RECBAR_TITLE: &str = "Capturo — gravando";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CaptureMode {
@@ -59,6 +60,10 @@ pub struct App {
     flow: Flow,
     overlay: Option<Overlay>,
     recorder: Option<Recorder>,
+    /// The frame around the area being recorded.
+    rec_frame: Option<crate::winutil::RecFrame>,
+    /// The recording bar was found and left out of the video.
+    recbar_ready: bool,
     hotkeys: Option<Hotkeys>,
     hotkey_error: Option<String>,
     font: FontArc,
@@ -174,6 +179,8 @@ impl App {
             flow: Flow::Idle,
             overlay: None,
             recorder: None,
+            rec_frame: None,
+            recbar_ready: false,
             hotkeys,
             hotkey_error,
             font,
@@ -241,6 +248,12 @@ impl App {
         if self.to_tray_after_frames > 0 {
             // still on its way back to the tray: this capture goes back there too
             self.to_tray_after_frames = 0;
+            self.from_tray = true;
+        }
+        if tray::is_hidden() {
+            // it went back to the tray earlier in this same frame (right after an Esc): a hidden
+            // window runs no frames, so the capture would never get to the selection
+            tray::wake(true);
             self.from_tray = true;
         }
         if self.recorder.is_some() {
@@ -378,13 +391,22 @@ impl App {
                 }
                 None => self.open_overlay(ctx, OverlayMode::Region, desktop),
             },
+            // a video never starts on its own: the area (the whole monitor, or one to drag) is
+            // shown to adjust, with the sound switches, until "Gravar"
             CaptureMode::Video => {
                 let m = desktop.monitor_at(saved_center.0, saved_center.1);
-                let r = IRect { x: m.x + desktop.origin.0, y: m.y + desktop.origin.1, w: m.w, h: m.h };
-                self.start_recording(ctx, r);
+                self.open_overlay(ctx, OverlayMode::VideoRegion, desktop);
+                if let Some(ov) = self.overlay.take() {
+                    self.overlay = Some(ov.with_video(self.settings.video_system_audio, self.settings.video_mic, Some(m)));
+                }
             }
             CaptureMode::Color => self.open_overlay(ctx, OverlayMode::Color, desktop),
-            CaptureMode::VideoRegion => self.open_overlay(ctx, OverlayMode::VideoRegion, desktop),
+            CaptureMode::VideoRegion => {
+                self.open_overlay(ctx, OverlayMode::VideoRegion, desktop);
+                if let Some(ov) = self.overlay.take() {
+                    self.overlay = Some(ov.with_video(self.settings.video_system_audio, self.settings.video_mic, None));
+                }
+            }
             _ => self.open_overlay(ctx, OverlayMode::Region, desktop),
         }
     }
@@ -415,16 +437,23 @@ impl App {
             OverlayResult::Region(r) => {
                 let ov = self.overlay.take().expect("overlay");
                 let screen_rect = IRect { x: r.x + ov.desktop.origin.0, y: r.y + ov.desktop.origin.1, w: r.w, h: r.h };
-                if ov.mode == OverlayMode::VideoRegion {
-                    self.start_recording(ctx, screen_rect);
-                } else {
-                    self.settings.last_region = Some([screen_rect.x, screen_rect.y, screen_rect.w, screen_rect.h]);
-                    self.settings.save();
-                    match ov.desktop.crop(r) {
-                        Some(img) => self.finish_image(ctx, img),
-                        None => self.restore_main(ctx),
-                    }
+                self.settings.last_region = Some([screen_rect.x, screen_rect.y, screen_rect.w, screen_rect.h]);
+                self.settings.save();
+                match ov.desktop.crop(r) {
+                    Some(img) => self.finish_image(ctx, img),
+                    None => self.restore_main(ctx),
                 }
+            }
+            OverlayResult::Record { rect, system_audio, mic } => {
+                let ov = self.overlay.take().expect("overlay");
+                let screen_rect = IRect { x: rect.x + ov.desktop.origin.0, y: rect.y + ov.desktop.origin.1, w: rect.w, h: rect.h };
+                // the switches are remembered for the next recording
+                if (self.settings.video_system_audio, self.settings.video_mic) != (system_audio, mic) {
+                    self.settings.video_system_audio = system_audio;
+                    self.settings.video_mic = mic;
+                    self.settings.save();
+                }
+                self.start_recording(ctx, screen_rect, video::Sound { system: system_audio, mic });
             }
         }
     }
@@ -471,14 +500,20 @@ impl App {
         self.window_picker = Some(list);
     }
 
-    fn start_recording(&mut self, ctx: &Context, rect: IRect) {
+    fn start_recording(&mut self, ctx: &Context, rect: IRect, sound: video::Sound) {
         let Some(ff) = self.ffmpeg.clone() else {
             self.restore_main(ctx);
             return;
         };
         let out = self.settings.next_file_name(true);
-        match Recorder::start(&ff, rect, self.settings.video_fps, self.settings.video_mouse, out) {
+        match Recorder::start(&ff, rect, self.settings.video_fps, self.settings.video_mouse, sound, out) {
             Ok(r) => {
+                // the thin frame showing what is being recorded (left out of the video)
+                self.rec_frame = crate::winutil::RecFrame::show(r.rect);
+                self.recbar_ready = false;
+                if let Some(w) = r.warning.clone() {
+                    self.toast(format!("Gravando sem esse som: {w}"));
+                }
                 self.recorder = Some(r);
                 tray::set_recording(true);
                 // keep the main window out of the recording
@@ -492,6 +527,8 @@ impl App {
 
     fn stop_recording(&mut self, ctx: &Context) {
         let Some(rec) = self.recorder.take() else { return };
+        self.rec_frame = None;
+        crate::winutil::hide_now(RECBAR_TITLE);
         tray::set_recording(false);
         match rec.stop() {
             Ok(path) => {
@@ -515,35 +552,69 @@ impl App {
         }
         let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
         let r = rec.rect;
-        let (bw, bh) = (230.0, 46.0);
-        // below the recorded area when there is room, otherwise inside its top-right corner
-        let below = (r.y + r.h) as f32 / ppp + 8.0;
-        let pos = if r.w < 1200 { pos2((r.x as f32 + r.w as f32 / 2.0) / ppp - bw / 2.0, below) } else { pos2((r.x + r.w) as f32 / ppp - bw - 16.0, r.y as f32 / ppp + 16.0) };
+        let (bw, bh) = (318.0, 48.0);
+        // Where the bar starts: centred under the recorded area when there is room on that
+        // screen, otherwise inside it near the bottom. It is left out of the video, so it can
+        // be dragged anywhere (egui keeps the window where it was dragged, as this position
+        // does not change).
+        let screen_bottom = crate::winutil::monitor_bottom(r.x + r.w / 2, r.y + r.h / 2);
+        let below = (r.y + r.h) as f32 / ppp + 12.0;
+        let x = (r.x as f32 + r.w as f32 / 2.0) / ppp - bw / 2.0;
+        let y = if below + bh < screen_bottom as f32 / ppp - 8.0 { below } else { (r.y + r.h) as f32 / ppp - bh - 24.0 };
+        let paused = rec.is_paused();
         let elapsed = rec.elapsed_text();
+        let sound = rec.sound;
         let mut stop = false;
+        let mut toggle_pause = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("capturo-recbar"),
             egui::ViewportBuilder::default()
-                .with_title("Capturo — gravando")
+                .with_title(RECBAR_TITLE)
                 .with_decorations(false)
                 .with_always_on_top()
                 .with_taskbar(false)
                 .with_resizable(false)
-                .with_position(pos)
+                .with_position(pos2(x, y))
                 .with_inner_size(vec2(bw, bh)),
             |ctx, _| {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(Color32::from_rgb(28, 30, 36)).inner_margin(egui::Margin::symmetric(12, 7)))
+                    .frame(egui::Frame::new().fill(Color32::from_rgb(28, 30, 36)).inner_margin(egui::Margin::symmetric(6, 7)))
                     .show(ctx, |ui| {
+                        // the whole bar drags the window, except its buttons
+                        let bg = ui.interact(ui.max_rect(), egui::Id::new("recbar-drag"), Sense::click_and_drag());
+                        if bg.drag_started() {
+                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
                         ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (grip, grip_resp) = ui.allocate_exact_size(vec2(16.0, 30.0), Sense::drag());
+                            ui_kit::draw_icon(ui.painter(), Rect::from_center_size(grip.center(), vec2(16.0, 18.0)), Icon::Grip, Color32::from_white_alpha(110));
+                            if grip_resp.drag_started() {
+                                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                            }
+                            grip_resp.on_hover_cursor(egui::CursorIcon::Grab);
                             let blink = (ctx.input(|i| i.time) * 2.0) as i64 % 2 == 0;
-                            let (dot, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 6.0, if blink { DANGER } else { DANGER.gamma_multiply(0.4) });
-                            ui.label(egui::RichText::new(format!("Gravando  {elapsed}")).color(Color32::WHITE).size(14.0));
+                            let (dot, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                            let dot_color = if paused { Color32::from_rgb(245, 166, 35) } else if blink { DANGER } else { DANGER.gamma_multiply(0.4) };
+                            ui.painter().circle_filled(dot.center(), 6.0, dot_color);
+                            ui.label(egui::RichText::new(elapsed.clone()).color(Color32::WHITE).size(15.0).monospace());
+                            // what sound is going in
+                            for (on, icon, tip) in [(sound.system, Icon::Speaker, "Som do sistema"), (sound.mic, Icon::Mic, "Microfone")] {
+                                let (ir, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                                let c = if on { Color32::from_white_alpha(200) } else { Color32::from_white_alpha(60) };
+                                ui_kit::draw_icon(ui.painter(), ir, icon, c);
+                                if !on {
+                                    ui.painter().line_segment([ir.left_bottom() + vec2(2.0, -2.0), ir.right_top() + vec2(-2.0, 2.0)], Stroke::new(1.6, c));
+                                }
+                                resp.on_hover_text(format!("{tip}: {}", if on { "gravando" } else { "desligado" }));
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let b = egui::Button::new(egui::RichText::new("Parar").color(Color32::WHITE)).fill(DANGER).corner_radius(CornerRadius::same(7));
-                                if ui.add(b).clicked() {
+                                if crate::overlay::bar_button(ui, Icon::Stop, "Parar", Some(DANGER), true).clicked() {
                                     stop = true;
+                                }
+                                let (icon, label) = if paused { (Icon::Play, "Continuar") } else { (Icon::Pause, "Pausar") };
+                                if crate::overlay::bar_button(ui, icon, label, None, true).clicked() {
+                                    toggle_pause = true;
                                 }
                             });
                         });
@@ -551,6 +622,29 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(250));
             },
         );
+        // the bar stays out of the recording (Windows 10 2004 and later)
+        if !self.recbar_ready {
+            if let Some(h) = crate::winutil::thread_window(RECBAR_TITLE) {
+                crate::winutil::exclude_from_capture(h);
+                self.recbar_ready = true;
+            }
+        }
+        if toggle_pause {
+            if let Some(rec) = &mut self.recorder {
+                let res = if rec.is_paused() { rec.resume() } else {
+                    rec.pause();
+                    Ok(())
+                };
+                if let Some(f) = &self.rec_frame {
+                    f.set_color(if rec.is_paused() { crate::winutil::FRAME_PAUSED } else { crate::winutil::FRAME_RECORDING });
+                }
+                if let Err(e) = res {
+                    self.toast(e);
+                    self.stop_recording(ctx);
+                    return;
+                }
+            }
+        }
         if stop {
             self.stop_recording(ctx);
         }

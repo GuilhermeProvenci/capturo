@@ -18,7 +18,7 @@ use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VK_CONTROL, VK_ESCAPE,
-    VK_F9, VK_MENU, VK_RETURN,
+    VK_F10, VK_F9, VK_MENU, VK_RETURN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GWL_EXSTYLE, WS_EX_TOOLWINDOW, GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetCursorPos, SM_CXSCREEN,
@@ -27,6 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const MAIN_TITLE: &str = "Capturo";
 const SELECTION_TITLE: &str = "Capturo — seleção";
+const RECBAR_TITLE: &str = "Capturo — gravando";
 
 // ------------------------------------------------------------------ the program under test
 
@@ -328,6 +329,114 @@ fn png_size(path: &Path) -> Option<(u32, u32)> {
     Some((u32::from_be_bytes(b[16..20].try_into().unwrap()), u32::from_be_bytes(b[20..24].try_into().unwrap())))
 }
 
+/// A plain white window over the whole primary screen (not topmost: Capturo's windows go over
+/// it), so a black frame stands out. Closed when dropped.
+struct WhiteScreen {
+    hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WhiteScreen {
+    fn show() -> WhiteScreen {
+        use windows_sys::Win32::Graphics::Gdi::{GetStockObject, WHITE_BRUSH};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, MSG, WNDCLASSW, WS_POPUP, WS_VISIBLE};
+        let cell = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let out = cell.clone();
+        let thread = std::thread::spawn(move || unsafe {
+            dpi_aware();
+            let class: Vec<u16> = "CapturoTesteFundoBranco\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: GetModuleHandleW(std::ptr::null()),
+                hbrBackground: GetStockObject(WHITE_BRUSH) as _,
+                lpszClassName: class.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let (sw, sh) = screen_size();
+            let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP | WS_VISIBLE, 0, 0, sw, sh, std::ptr::null_mut(), std::ptr::null_mut(), wc.hInstance, std::ptr::null());
+            out.store(hwnd as isize, std::sync::atomic::Ordering::SeqCst);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            }
+        });
+        wait("o fundo branco aparecer", Duration::from_secs(3), || (cell.load(std::sync::atomic::Ordering::SeqCst) != 0).then_some(()));
+        WhiteScreen { hwnd: cell, thread: Some(thread) }
+    }
+}
+
+impl Drop for WhiteScreen {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE, WM_QUIT};
+        let h = self.hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
+        unsafe {
+            PostMessageW(h, WM_CLOSE, 0, 0);
+            PostMessageW(h, WM_QUIT, 0, 0);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Samples the whole screen (shrunk to 32x18) as fast as it can, counting the samples where
+/// most of the screen is black.
+struct FlashWatch {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<(u32, u32, Vec<Instant>)>,
+}
+
+impl FlashWatch {
+    fn start() -> FlashWatch {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || unsafe {
+            use windows_sys::Win32::Graphics::Gdi::*;
+            dpi_aware();
+            let (sw, sh) = screen_size();
+            let (w, h) = (32i32, 18i32);
+            let screen = GetDC(std::ptr::null_mut());
+            let mem = CreateCompatibleDC(screen);
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let old = SelectObject(mem, bmp as _);
+            SetStretchBltMode(mem, COLORONCOLOR);
+            let (mut dark, mut samples) = (0u32, 0u32);
+            let mut when = Vec::new();
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                StretchBlt(mem, 0, 0, w, h, screen, 0, 0, sw, sh, SRCCOPY | CAPTUREBLT);
+                let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+                let black = px.chunks(4).filter(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) < 3 * 40).count();
+                samples += 1;
+                if black * 10 >= (w * h) as usize * 6 {
+                    dark += 1;
+                    when.push(Instant::now());
+                }
+            }
+            SelectObject(mem, old);
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            (dark, samples, when)
+        });
+        FlashWatch { stop, thread }
+    }
+
+    /// (dark samples, all samples, when the dark ones were taken)
+    fn stop(self) -> (u32, u32, Vec<Instant>) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.thread.join().unwrap()
+    }
+}
+
 // ------------------------------------------------------------------ tests
 
 #[test]
@@ -345,6 +454,148 @@ fn atalho_com_o_capturo_na_bandeja_abre_a_selecao_direto() {
         assert!(!app.on_screen(main), "a janela principal deveria continuar na bandeja ({round}ª vez)");
     }
     assert!(app.captures().is_empty(), "o Esc não deveria salvar nada");
+}
+
+#[test]
+#[ignore = "usa o teclado, o mouse e a tela do Windows"]
+fn abrir_e_fechar_a_selecao_nao_pisca_a_tela_de_preto() {
+    // um fundo branco na tela toda: a seleção mostra esse branco escurecido (cinza claro); um
+    // quadro preto é a janela aparecendo antes de ter sido desenhada
+    let _white = WhiteScreen::show();
+    std::thread::sleep(Duration::from_millis(400));
+    let app = Capturo::start("piscar", true);
+    let mut flashes = Vec::new();
+    for round in 1..=3 {
+        let watch = FlashWatch::start();
+        let t_press = Instant::now();
+        app.press_capture();
+        app.wait_selection(&format!("a seleção abrir ({round}ª vez)"));
+        std::thread::sleep(Duration::from_millis(300));
+        let t_esc = Instant::now();
+        keys(&[VK_ESCAPE]);
+        app.wait_selection_closed(&format!("o Esc fechar a seleção ({round}ª vez)"));
+        std::thread::sleep(Duration::from_millis(300));
+        let (dark, samples, when) = watch.stop();
+        let at: Vec<String> = when
+            .iter()
+            .map(|t| if *t < t_esc { format!("abrir+{}ms", (*t - t_press).as_millis()) } else { format!("esc+{}ms", (*t - t_esc).as_millis()) })
+            .collect();
+        eprintln!("{round}ª vez: {dark} quadros pretos em {samples} amostras: {}", at.join(" "));
+        if dark > 0 {
+            flashes.push(format!("{round}ª vez: {dark} de {samples} amostras pretas"));
+        }
+    }
+    // terminar a captura arrastando (o clique) também fecha a seleção
+    let watch = FlashWatch::start();
+    app.press_capture();
+    app.wait_selection("a seleção abrir (para arrastar)");
+    drag((200, 200), (400, 330));
+    app.wait_capture();
+    app.wait_selection_closed("a seleção fechar depois de capturar");
+    std::thread::sleep(Duration::from_millis(300));
+    let (dark, samples, _) = watch.stop();
+    eprintln!("arrastando: {dark} quadros pretos em {samples} amostras");
+    if dark > 0 {
+        flashes.push(format!("arrastando: {dark} de {samples} amostras pretas"));
+    }
+    assert!(flashes.is_empty(), "a tela piscou de preto: {}", flashes.join("; "));
+}
+
+/// Not a check: pictures of the video selection and of the recording bar, for a person to look
+/// at. `CAPTURO_FOTOS=<pasta>` says where they go.
+#[test]
+#[ignore = "só gera fotos da gravação de vídeo para conferir o visual"]
+fn fotos_da_gravacao_de_video() {
+    let Some(dir) = std::env::var_os("CAPTURO_FOTOS").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    // the bar and the frame are normally left out of screenshots
+    std::env::set_var("CAPTURO_MOSTRAR_EM_CAPTURAS", "1");
+    let app = Capturo::start_with("fotos", true, |s| {
+        s["shortcuts"]["record_video_region"] = "Ctrl+Alt+F10".into();
+        s["video_system_audio"] = true.into();
+        s["video_mic"] = false.into();
+    });
+    keys(&[VK_CONTROL, VK_MENU, VK_F10]);
+    app.wait_selection("a seleção do vídeo abrir");
+    drag((400, 250), (1100, 650));
+    unsafe { SetCursorPos(1100, 650) };
+    std::thread::sleep(Duration::from_millis(600));
+    screenshot(&dir.join("1-selecao-video.png"));
+    keys(&[VK_RETURN]);
+    wait("a barra de gravação aparecer", Duration::from_secs(5), || app.window(RECBAR_TITLE).filter(|h| app.on_screen(*h)));
+    std::thread::sleep(Duration::from_millis(1200));
+    screenshot(&dir.join("2-gravando.png"));
+    keys(&[VK_CONTROL, VK_MENU, VK_F10]);
+    wait("o vídeo ser salvo", Duration::from_secs(10), || app.captures().into_iter().find(|p| p.extension().map(|e| e == "mp4").unwrap_or(false)));
+}
+
+/// The primary screen as a PNG.
+fn screenshot(path: &Path) {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let (w, h) = screen_size();
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp as _);
+        BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        GetDIBits(mem, bmp, 0, h as u32, px.as_mut_ptr() as _, &mut info, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        DeleteObject(bmp as _);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), screen);
+    }
+    for p in px.chunks_mut(4) {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    image::RgbaImage::from_raw(w as u32, h as u32, px).unwrap().save(path).unwrap();
+}
+
+#[test]
+#[ignore = "usa o teclado, o mouse e a tela do Windows (e o FFmpeg)"]
+fn video_mostra_a_area_para_ajustar_e_so_grava_depois_de_confirmar() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+    let app = Capturo::start_with("video", true, |s| {
+        s["shortcuts"]["record_video_region"] = "Ctrl+Alt+F10".into();
+        s["video_system_audio"] = false.into();
+        s["video_mic"] = false.into();
+    });
+    let record_keys = || keys(&[VK_CONTROL, VK_MENU, VK_F10]);
+    record_keys();
+    app.wait_selection("a seleção do vídeo abrir");
+    drag((300, 300), (700, 600));
+    std::thread::sleep(Duration::from_millis(800));
+    let sel = app.window(SELECTION_TITLE).expect("seleção");
+    assert!(app.on_screen(sel), "depois de escolher a área, a seleção deveria continuar na tela para ajustar");
+    assert!(app.window(RECBAR_TITLE).is_none(), "não deveria começar a gravar antes de confirmar");
+    // a borda direita mais para a direita
+    drag((701, 450), (801, 450));
+    std::thread::sleep(Duration::from_millis(300));
+    keys(&[VK_RETURN]);
+    let bar = wait("a barra de gravação aparecer", Duration::from_secs(5), || app.window(RECBAR_TITLE).filter(|h| app.on_screen(*h)));
+    wait("a moldura da área gravada aparecer", Duration::from_secs(3), || app.windows().into_iter().find(|w| w.class == "CapturoRecFrame" && w.visible));
+    let frame = app.windows().into_iter().find(|w| w.class == "CapturoRecFrame").unwrap();
+    let (l, t, r, b) = frame.rect;
+    assert!((l - 297).abs() <= 3 && (t - 297).abs() <= 3 && (r - 804).abs() <= 4 && (b - 604).abs() <= 4, "moldura em {:?}, esperado ~(297, 297, 804, 604)", frame.rect);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut affinity = 0u32;
+    unsafe { GetWindowDisplayAffinity(bar, &mut affinity) };
+    assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE, "a barra de gravação deveria ficar fora do vídeo");
+    std::thread::sleep(Duration::from_millis(1500));
+    record_keys(); // o mesmo atalho para
+    let video = wait("o vídeo ser salvo", Duration::from_secs(10), || app.captures().into_iter().find(|p| p.extension().map(|e| e == "mp4").unwrap_or(false)));
+    assert!(std::fs::metadata(&video).map(|m| m.len()).unwrap_or(0) > 1000, "vídeo vazio");
+    wait("a barra e a moldura sumirem", Duration::from_secs(4), || {
+        (app.window(RECBAR_TITLE).map(|h| !app.on_screen(h)).unwrap_or(true) && !app.windows().iter().any(|w| w.class == "CapturoRecFrame" && w.visible)).then_some(())
+    });
 }
 
 #[test]

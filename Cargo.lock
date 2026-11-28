@@ -679,6 +679,7 @@ dependencies = [
  "serde_json",
  "tiny-skia",
  "trash",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
  "xcap",
 ]

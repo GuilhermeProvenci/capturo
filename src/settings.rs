@@ -69,6 +69,9 @@ pub struct Settings {
     pub video_fps: u32,
     pub video_mouse: bool,
     pub ffmpeg_path: String,
+    /// Record the computer's sound / the microphone (the switches on the video selection).
+    pub video_system_audio: bool,
+    pub video_mic: bool,
     pub last_region: Option<[i32; 4]>,
     pub file_ext: String,
     pub jpeg_quality: u8,
@@ -103,6 +106,8 @@ impl Default for Settings {
             video_fps: 24,     // videoFps = 24
             video_mouse: true, // videoCaptureMouse = 1
             ffmpeg_path: String::new(),
+            video_system_audio: true,
+            video_mic: false,
             last_region: None,
             file_ext: "png".into(), // screenshotDefaultExt = ".png"
             jpeg_quality: 90,       // screenshotQuality = 90
