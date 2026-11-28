@@ -559,6 +559,39 @@ fn screenshot(path: &Path) {
     image::RgbaImage::from_raw(w as u32, h as u32, px).unwrap().save(path).unwrap();
 }
 
+/// The video editor's engine on a generated video: cuts, crop, scale, sound and GIF.
+#[test]
+#[ignore = "precisa do FFmpeg instalado"]
+fn editor_de_video_corta_recorta_e_exporta() {
+    let ff = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join(r"Microsoft\WinGet\Links\ffmpeg.exe")).filter(|p| p.is_file());
+    let Some(ff) = ff else {
+        eprintln!("FFmpeg não encontrado: teste pulado");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("capturo-editor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let video = dir.join("teste.mp4");
+    let ok = Command::new(&ff)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "12"])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-g", "48", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&video)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "gerar o vídeo de teste");
+    let out = Command::new(env!("CARGO_BIN_EXE_capturo")).arg("--media-check").arg(&video).arg(dir.join("out")).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    eprintln!("{text}");
+    assert!(text.contains("duration: 12.0, width: 1280, height: 720, fps: 24.0, has_audio: true"), "detalhes do vídeo");
+    assert!(text.contains("thumbnails") && text.contains("16 of Some([96, 54])"), "miniaturas");
+    assert!(text.contains("stream: 288 frames"), "todos os quadros na reprodução");
+    // 12 s, sem 1 s em cada ponta e sem 2 s no meio; recortado 640x360 e reduzido a 240 de altura
+    assert!(text.contains("result Some((8.0, 426, 240, true))"), "MP4 cortado, recortado, com som");
+    assert!(text.contains("result Some((4.0, 480, 270, false))"), "GIF de 4 s, 480 px, sem som");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 #[ignore = "usa o teclado, o mouse e a tela do Windows (e o FFmpeg)"]
 fn video_mostra_a_area_para_ajustar_e_so_grava_depois_de_confirmar() {

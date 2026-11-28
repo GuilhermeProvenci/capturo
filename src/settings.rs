@@ -51,6 +51,36 @@ pub fn windows_prefers_dark() -> bool {
     }
 }
 
+/// What happens when a recording stops.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AfterVideo {
+    /// The MP4 goes to the folder and the gallery (as before).
+    Save,
+    /// The video editor opens with it, to cut and choose the format.
+    Editor,
+}
+
+/// The last choices made when saving from the video editor.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct ExportPrefs {
+    /// GIF was the last format chosen (else MP4).
+    pub gif: bool,
+    pub quality: crate::media::Quality,
+    pub height: Option<u32>,
+    pub fps: Option<u32>,
+    pub audio: bool,
+    pub gif_width: Option<u32>,
+    pub gif_fps: u32,
+    pub gif_loop: bool,
+}
+
+impl Default for ExportPrefs {
+    fn default() -> Self {
+        ExportPrefs { gif: false, quality: crate::media::Quality::Medium, height: None, fps: None, audio: true, gif_width: Some(640), gif_fps: 15, gif_loop: true }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FilenameType {
     Date,
@@ -72,6 +102,8 @@ pub struct Settings {
     /// Record the computer's sound / the microphone (the switches on the video selection).
     pub video_system_audio: bool,
     pub video_mic: bool,
+    pub after_video: AfterVideo,
+    pub video_export: ExportPrefs,
     pub last_region: Option<[i32; 4]>,
     pub file_ext: String,
     pub jpeg_quality: u8,
@@ -108,6 +140,8 @@ impl Default for Settings {
             ffmpeg_path: String::new(),
             video_system_audio: true,
             video_mic: false,
+            after_video: AfterVideo::Save,
+            video_export: ExportPrefs::default(),
             last_region: None,
             file_ext: "png".into(), // screenshotDefaultExt = ".png"
             jpeg_quality: 90,       // screenshotQuality = 90

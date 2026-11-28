@@ -36,7 +36,7 @@ pub struct Gallery {
     dims: HashMap<PathBuf, (u32, u32)>,
     pending: HashSet<PathBuf>,
     _tx: Sender<ThumbResult>,
-    rx: Receiver<(PathBuf, Option<(ColorImage, (u32, u32))>)>,
+    rx: Receiver<ThumbResult>,
     last_scan: Option<Instant>,
     stamps: HashMap<PathBuf, SystemTime>,
     pub selected: Option<PathBuf>,
@@ -153,7 +153,7 @@ impl Gallery {
                 items.push(Item { path: p, kind, modified, bytes: meta.len(), dims });
             }
         }
-        items.sort_by(|a, b| b.modified.cmp(&a.modified));
+        items.sort_by_key(|i| std::cmp::Reverse(i.modified));
         self.items = items;
         if let Some(sel) = &self.selected {
             if !self.items.iter().any(|i| &i.path == sel) {

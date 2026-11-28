@@ -275,6 +275,134 @@ fn run(source: Source, path: &Path, stop: &AtomicBool, ready: std::sync::mpsc::S
     }
 }
 
+/// Plays f32 stereo 48 kHz sound read from a process's stdout (FFmpeg, media::sound_from) on
+/// the default speakers. Dropping it stops the sound and the process.
+pub struct Playback {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    child: std::process::Child,
+}
+
+impl Playback {
+    pub fn start(mut child: std::process::Child) -> Result<Playback, String> {
+        let out = child.stdout.take().ok_or("sem saída de som")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || play(out, &flag, tx));
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Playback { stop, thread: Some(thread), child }),
+            Ok(Err(e)) => {
+                let _ = child.kill();
+                Err(e)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = child.kill();
+                Err("o alto-falante não respondeu".into())
+            }
+        }
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.child.kill();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+fn play(mut input: impl std::io::Read, stop: &AtomicBool, ready: std::sync::mpsc::Sender<Result<(), String>>) {
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let _com = ComGuard;
+    let setup = || -> windows::core::Result<(IAudioClient, IAudioRenderClient, u32)> {
+        unsafe {
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let fmt = WAVEFORMATEX {
+                wFormatTag: 3,
+                nChannels: CHANNELS,
+                nSamplesPerSec: RATE,
+                nAvgBytesPerSec: RATE * FRAME as u32,
+                nBlockAlign: FRAME as u16,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+            // 60 ms of buffer: little delay behind the picture, room for a 10 ms refill
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 600_000, 0, &fmt, None)?;
+            let render: IAudioRenderClient = client.GetService()?;
+            let size = client.GetBufferSize()?;
+            Ok((client, render, size))
+        }
+    };
+    let (client, render, size) = match setup() {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = ready.send(Err(format!("não foi possível tocar o som: {}", e.message())));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    // one buffer for the whole playback, reused
+    let mut buf = vec![0u8; size as usize * FRAME];
+    let mut pending = 0usize; // bytes in buf not yet handed to Windows
+    let mut started = false;
+    let mut ended = false;
+    while !stop.load(Ordering::SeqCst) {
+        let padding = unsafe { client.GetCurrentPadding() }.unwrap_or(size);
+        let room = (size - padding.min(size)) as usize * FRAME;
+        if !ended && pending < room {
+            match input.read(&mut buf[pending..room]) {
+                Ok(0) | Err(_) => ended = true,
+                Ok(n) => pending += n,
+            }
+        }
+        let frames = (pending.min(room) / FRAME) as u32;
+        if frames > 0 {
+            if let Ok(dst) = unsafe { render.GetBuffer(frames) } {
+                let bytes = frames as usize * FRAME;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, bytes);
+                    let _ = render.ReleaseBuffer(frames, 0);
+                }
+                buf.copy_within(bytes..pending, 0);
+                pending -= bytes;
+            }
+            if !started {
+                started = unsafe { client.Start() }.is_ok();
+            }
+        }
+        if ended && pending < FRAME && padding == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    unsafe {
+        let _ = client.Stop();
+    }
+}
+
+#[cfg(not(windows))]
+fn play(_: impl std::io::Read, _: &AtomicBool, ready: std::sync::mpsc::Sender<Result<(), String>>) {
+    let _ = ready.send(Err("som só no Windows".into()));
+}
+
 #[cfg(not(windows))]
 fn run(_: Source, _: &Path, _: &AtomicBool, ready: std::sync::mpsc::Sender<Result<(), String>>) -> Result<u64, String> {
     let _ = ready.send(Err("som só no Windows".into()));

@@ -6,7 +6,8 @@ use crate::editor::{self, Editor, EditorEvent};
 use crate::gallery::{self, Gallery, ItemKind};
 use crate::hotkeys::{HotAction, Hotkeys};
 use crate::overlay::{Overlay, OverlayMode, OverlayResult};
-use crate::settings::{AfterCapture, FilenameType, Settings, Theme};
+use crate::settings::{AfterCapture, AfterVideo, FilenameType, Settings, Theme};
+use crate::video_editor::{VideoEditor, VideoEvent};
 use crate::shortcuts::{self, Combo, Group};
 use crate::ui_kit::{self, Icon, ACCENT, DANGER};
 use crate::video::{self, Recorder};
@@ -66,6 +67,9 @@ pub struct App {
     recbar_ready: bool,
     /// The "precisa do FFmpeg" dialog (download or choose the file).
     ffmpeg_prompt: bool,
+    video_editor: Option<VideoEditor>,
+    /// A video to open in the editor in this frame's update.
+    open_video: Option<PathBuf>,
     hotkeys: Option<Hotkeys>,
     hotkey_error: Option<String>,
     font: FontArc,
@@ -187,6 +191,9 @@ impl App {
             recbar_ready: false,
             // `--demo-ffmpeg` (with --screenshot) shows the dialog
             ffmpeg_prompt: screenshot.is_some() && std::env::args().any(|a| a == "--demo-ffmpeg"),
+            video_editor: None,
+            // `--edit-video <file>`: opens a video in the editor (developer checks)
+            open_video: std::env::args().position(|a| a == "--edit-video").and_then(|i| std::env::args().nth(i + 1)).map(PathBuf::from),
             hotkeys,
             hotkey_error,
             font,
@@ -308,6 +315,56 @@ impl App {
             Flow::Hiding { mode, at: Instant::now() + Duration::from_millis(320) }
         };
         ctx.request_repaint();
+    }
+
+    fn open_video_editor(&mut self, ctx: &Context, path: PathBuf) {
+        let Some(ff) = self.ffmpeg.clone() else {
+            self.ffmpeg_prompt = true;
+            return;
+        };
+        match VideoEditor::open(&ff, &path, self.settings.video_export.clone(), ctx) {
+            Ok(mut ve) => {
+                // `--demo-video-edits` (with --screenshot): sample cuts and crop, for pictures
+                if self.shot.is_some() && std::env::args().any(|a| a == "--demo-video-edits") {
+                    ve.demo_edits();
+                }
+                self.editor = None;
+                self.video_editor = Some(ve);
+            }
+            Err(e) => self.toast(format!("Não foi possível abrir o vídeo: {e}")),
+        }
+    }
+
+    /// The video editor's frame; true while it is open (instead of the gallery).
+    fn run_video_editor(&mut self, ctx: &Context) -> bool {
+        let Some(ve) = &mut self.video_editor else { return false };
+        let events = ve.ui(ctx, self.settings.dark_mode);
+        // the export choices are remembered (#5)
+        if ve.prefs() != &self.settings.video_export {
+            self.settings.video_export = ve.prefs().clone();
+            self.settings.save();
+        }
+        for e in events {
+            match e {
+                VideoEvent::Close => self.video_editor = None,
+                VideoEvent::Saved(p) => {
+                    if gallery::kind_of(&p) == Some(ItemKind::Video) {
+                        if let Some(ff) = &self.ffmpeg {
+                            video::make_thumbnail(ff, &p, &gallery::thumb_path_for_video(&p));
+                        }
+                    }
+                    self.video_editor = None;
+                    self.gallery.invalidate();
+                    self.gallery.selected = Some(p.clone());
+                    let what = if p.extension().map(|e| e == "gif").unwrap_or(false) { "GIF salvo" } else { "Vídeo salvo" };
+                    self.toast(format!("{what}: {}", p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
+                }
+            }
+        }
+        if self.video_editor.is_none() {
+            ctx.request_repaint();
+        }
+        true
     }
 
     /// FFmpeg found (or downloaded): the gallery uses it too, for the video thumbnails.
@@ -591,8 +648,12 @@ impl App {
                     video::make_thumbnail(ff, &path, &gallery::thumb_path_for_video(&path));
                 }
                 self.gallery.invalidate();
-                self.gallery.selected = Some(path);
+                self.gallery.selected = Some(path.clone());
                 self.toast("Vídeo salvo");
+                // #7: straight into the editor, to cut and choose the format
+                if self.settings.after_video == AfterVideo::Editor {
+                    self.open_video = Some(path);
+                }
             }
             Err(e) => self.toast(e),
         }
@@ -709,7 +770,8 @@ impl App {
 
     fn open_item(&mut self, path: &std::path::Path) {
         match gallery::kind_of(path) {
-            Some(ItemKind::Video) => gallery::open_with_system(path),
+            // opened in the video editor in this frame's update (it needs the egui context)
+            Some(ItemKind::Video) => self.open_video = Some(path.to_path_buf()),
             _ => {
                 if self.gallery.demo {
                     return;
@@ -804,11 +866,10 @@ impl App {
                             let _ = std::fs::create_dir_all(&self.settings.folder);
                             gallery::open_with_system(&self.settings.folder);
                         }
-                        if self.recorder.is_some() {
-                            if ui_kit::action_button(ui, Icon::Stop, "Parar gravação", true).clicked() {
+                        if self.recorder.is_some()
+                            && ui_kit::action_button(ui, Icon::Stop, "Parar gravação", true).clicked() {
                                 self.stop_recording(ctx);
                             }
-                        }
                     });
                 });
             });
@@ -901,8 +962,14 @@ impl App {
                                     let p = item.path.clone();
                                     self.open_item(&p);
                                 }
-                            } else if ui_kit::action_button(ui, Icon::Play, "Reproduzir", true).clicked() && !self.gallery.demo {
-                                gallery::open_with_system(&item.path);
+                            } else {
+                                if ui_kit::action_button(ui, Icon::Play, "Reproduzir", false).clicked() && !self.gallery.demo {
+                                    gallery::open_with_system(&item.path);
+                                }
+                                if ui_kit::action_button(ui, Icon::Edit, "Editar", true).clicked() {
+                                    let p = item.path.clone();
+                                    self.open_item(&p);
+                                }
                             }
                         });
                     });
@@ -1089,6 +1156,11 @@ impl App {
                     changed |= ui.add(egui::Slider::new(&mut s.delay_secs, 1..=30).text("segundos de atraso")).changed();
 
                     heading(ui, &pal, "Vídeo");
+                    ui.horizontal(|ui| {
+                        ui.label("Depois de gravar:");
+                        changed |= ui.selectable_value(&mut s.after_video, AfterVideo::Save, "Salvar direto").changed();
+                        changed |= ui.selectable_value(&mut s.after_video, AfterVideo::Editor, "Abrir o editor de vídeo").changed();
+                    });
                     changed |= ui.add(egui::Slider::new(&mut s.video_fps, 5..=60).text("quadros por segundo")).changed();
                     changed |= ui.checkbox(&mut s.video_mouse, "Gravar o cursor do mouse").changed();
                     match &self.ffmpeg {
@@ -1687,6 +1759,7 @@ impl eframe::App for App {
 
         // an update is installed only while nothing the person is doing would be cut short
         let busy = self.editor.is_some()
+            || self.video_editor.is_some()
             || self.recorder.is_some()
             || self.overlay.is_some()
             || !matches!(self.flow, Flow::Idle)
@@ -1748,7 +1821,12 @@ impl eframe::App for App {
         self.run_overlay(ctx);
         self.recording_bar(ctx);
 
-        if let Some(ed) = &mut self.editor {
+        if let Some(p) = self.open_video.take() {
+            self.open_video_editor(ctx, p);
+        }
+        if self.run_video_editor(ctx) {
+            // the video editor fills the window
+        } else if let Some(ed) = &mut self.editor {
             let events = ed.ui(ctx, &self.settings);
             for e in events {
                 match e {
