@@ -303,8 +303,31 @@ mod win {
         (pos.0 > OFFSCREEN / 2).then_some(pos)
     }
 
+    /// With WS_EX_TOOLWINDOW the window has no taskbar button. Windows reads the style when
+    /// the window is shown, so a visible window is hidden and shown again.
+    pub fn set_taskbar(hwnd: HWND, on: bool) {
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let tool = WS_EX_TOOLWINDOW as isize;
+            let new = if on { ex & !tool } else { ex | tool };
+            if new == ex {
+                return;
+            }
+            let visible = IsWindowVisible(hwnd) != 0;
+            if visible {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+            if visible {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
     pub fn show(main: isize, offscreen: bool, home: Option<(i32, i32)>) {
         let hwnd = main as HWND;
+        // a capture started from the tray runs with no taskbar button (as Screenpresso)
+        set_taskbar(hwnd, !offscreen);
         unsafe {
             let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
             if offscreen {
@@ -329,6 +352,7 @@ mod win {
     }
 
     pub fn foreground(main: isize) {
+        set_taskbar(main as HWND, true);
         unsafe {
             let hwnd = main as HWND;
             if IsIconic(hwnd) != 0 {
@@ -387,6 +411,15 @@ pub fn wake(for_capture: bool) {
     }
     let _ = main;
     s.ctx.request_repaint();
+}
+
+/// Gives the main window its taskbar button back (after a capture from the tray that ends
+/// with the window on screen).
+pub fn show_in_taskbar() {
+    #[cfg(windows)]
+    if let Some(s) = SHARED.get() {
+        win::set_taskbar(s.main.load(Ordering::SeqCst) as _, true);
+    }
 }
 
 /// Hides the main window; the app keeps running in the tray.

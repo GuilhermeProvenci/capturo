@@ -290,6 +290,8 @@ impl App {
         self.from_tray = false;
         if tray::is_hidden() {
             tray::wake(false);
+        } else {
+            tray::show_in_taskbar();
         }
         if let Some(p) = self.saved_pos.take() {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));

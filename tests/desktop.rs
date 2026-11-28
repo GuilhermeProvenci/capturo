@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_F9, VK_MENU, VK_RETURN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GWL_EXSTYLE, GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetCursorPos, SM_CXSCREEN,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GWL_EXSTYLE, WS_EX_TOOLWINDOW, GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetCursorPos, SM_CXSCREEN,
     SM_CYSCREEN,
 };
 
@@ -153,6 +153,11 @@ impl Capturo {
     /// The first capture saved, once its file is complete: its size.
     fn wait_capture(&self) -> (u32, u32) {
         wait("a captura ser salva", Duration::from_secs(5), || self.captures().first().and_then(|p| png_size(p)))
+    }
+
+    /// The main window has a button on the taskbar (visible and not a tool window).
+    fn in_taskbar(&self) -> bool {
+        self.windows().iter().any(|w| w.title == MAIN_TITLE && w.visible && w.ex_style & WS_EX_TOOLWINDOW == 0)
     }
 
     fn captures(&self) -> Vec<PathBuf> {
@@ -333,6 +338,7 @@ fn atalho_com_o_capturo_na_bandeja_abre_a_selecao_direto() {
     for round in 1..=3 {
         app.press_capture();
         app.wait_selection(&format!("a seleção abrir na frente, com o teclado ({round}ª vez)"));
+        assert!(!app.in_taskbar(), "capturando da bandeja, o Capturo não deveria aparecer na barra de tarefas ({round}ª vez)");
         keys(&[VK_ESCAPE]);
         app.wait_selection_closed(&format!("o Esc fechar a seleção sem deixar tela preta ({round}ª vez)"));
         let main = app.window(MAIN_TITLE).unwrap();
@@ -394,6 +400,7 @@ fn capturar_da_bandeja_com_galeria_mostra_a_janela() {
     wait("a janela principal aparecer na frente com a captura", Duration::from_secs(4), || {
         (app.on_screen(main) && unsafe { GetForegroundWindow() } == main).then_some(())
     });
+    assert!(app.in_taskbar(), "com a galeria na tela, o Capturo deveria estar na barra de tarefas");
     app.wait_selection_closed("a seleção fechar");
 }
 
@@ -406,4 +413,5 @@ fn abrir_de_novo_com_o_capturo_na_bandeja_mostra_a_janela() {
     let status = wait("o segundo Capturo encerrar", Duration::from_secs(5), || second.try_wait().unwrap());
     assert!(status.success(), "o segundo Capturo deveria só avisar o primeiro e sair");
     wait("a janela do primeiro Capturo aparecer", Duration::from_secs(4), || app.on_screen(main).then_some(()));
+    assert!(app.in_taskbar(), "aberta pelo exe, a janela deveria estar na barra de tarefas");
 }
