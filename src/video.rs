@@ -262,9 +262,11 @@ impl Recorder {
         format!("{:02}:{:02}", s / 60, s % 60)
     }
 
-    /// Stops and puts the pieces and the sound together into the final MP4.
-    pub fn stop(mut self) -> Result<PathBuf, String> {
+    /// Stops and puts the pieces and the sound together into the final MP4. `grab_ended` runs
+    /// as soon as FFmpeg has stopped grabbing the screen (before the slow part).
+    pub fn stop(mut self, grab_ended: impl FnOnce()) -> Result<PathBuf, String> {
         self.end_segment();
+        grab_ended();
         let result = self.assemble();
         if result.is_ok() {
             let _ = std::fs::remove_dir_all(&self.work);
@@ -470,7 +472,7 @@ mod tests {
             pieces: vec![super::Piece { video, system: Some((wav, frames)), mic: None }],
             recorded: std::time::Duration::ZERO,
         };
-        assert_eq!(rec.stop().unwrap(), out);
+        assert_eq!(rec.stop(|| ()).unwrap(), out);
         let text = String::from_utf8_lossy(&Command::new(&ff).args(["-hide_banner", "-i"]).arg(&out).output().unwrap().stderr).to_string();
         let d = super::parse_duration(&text).unwrap();
         assert!((d - 2.0).abs() < 0.1, "duração {d}: {text}");
