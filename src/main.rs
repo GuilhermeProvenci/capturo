@@ -255,7 +255,7 @@ fn selftest(dir: PathBuf) {
                         std::thread::sleep(std::time::Duration::from_secs(2));
                     }
                     println!("elapsed: {:.1}s", rec.elapsed().as_secs_f32());
-                    let res = rec.stop();
+                    let res = rec.stop(|| ());
                     println!("video: {:?} {} bytes, {:?} s", res, std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0), video::duration_secs(&ff, &out));
                     video::make_thumbnail(&ff, &out, &dir.join("thumb.png"));
                     println!("thumb exists: {}", dir.join("thumb.png").exists());

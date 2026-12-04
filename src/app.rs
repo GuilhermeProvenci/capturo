@@ -104,6 +104,13 @@ pub struct App {
     /// Stopped recordings being put together (sound mixed in, MP4 written, thumbnail) on their
     /// own threads: for a long recording that takes a while, and the window keeps working.
     finishing: Vec<std::thread::JoinHandle<Result<PathBuf, String>>>,
+    /// Set when FFmpeg has really stopped grabbing the screen after "stop": until then the
+    /// window shown again must stay out of the video (FFmpeg can lag behind on a busy PC).
+    grab_ended: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The main window was left out of captures while the grab ends.
+    main_excluded: bool,
+    /// The main window waits for the grab to end before showing (where it cannot be left out).
+    restore_after_grab: bool,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -233,6 +240,9 @@ impl App {
             to_tray_after_frames: 0,
             theme_checked: Instant::now(),
             finishing: Vec::new(),
+            grab_ended: None,
+            main_excluded: false,
+            restore_after_grab: false,
         }
     }
 
@@ -707,15 +717,46 @@ impl App {
         // a minute for a long one. On the UI thread that froze the window, the tray icon and the
         // hotkeys meanwhile (and the editor came only after it); `poll_finishing` takes it on.
         let (ff, c) = (self.ffmpeg.clone(), ctx.clone());
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.grab_ended = Some(ended.clone());
+        let c2 = c.clone();
         self.finishing.push(std::thread::spawn(move || {
-            let result = rec.stop();
+            let result = rec.stop(|| {
+                ended.store(true, Ordering::SeqCst);
+                c2.request_repaint();
+            });
             if let (Ok(path), Some(ff)) = (&result, &ff) {
                 video::make_thumbnail(ff, path, &gallery::thumb_path_for_video(path));
             }
             c.request_repaint();
             result
         }));
-        self.restore_main(ctx);
+        // FFmpeg reads "stop" only after the frames it is behind on, so the window comes back
+        // left out of the grab (shown at once), or, where that is not possible (Remote Desktop),
+        // once the grab has ended
+        if self.main_hwnd != 0 && !crate::winutil::remote_session() && crate::winutil::exclude_from_capture(self.main_hwnd) {
+            self.main_excluded = true;
+            self.restore_main(ctx);
+        } else if self.main_hwnd != 0 {
+            self.restore_after_grab = true;
+        } else {
+            self.restore_main(ctx);
+        }
+    }
+
+    /// The grab of a stopped recording has ended: the window back in captures, or shown.
+    fn poll_grab_ended(&mut self, ctx: &Context) {
+        let Some(flag) = &self.grab_ended else { return };
+        if !flag.load(Ordering::SeqCst) {
+            return;
+        }
+        self.grab_ended = None;
+        if std::mem::take(&mut self.main_excluded) {
+            crate::winutil::include_in_capture(self.main_hwnd);
+        }
+        if std::mem::take(&mut self.restore_after_grab) {
+            self.restore_main(ctx);
+        }
     }
 
     /// Recordings stopped earlier that are ready: in the gallery, and in the editor (#7).
@@ -2018,6 +2059,7 @@ impl eframe::App for App {
         self.run_flow(ctx);
         self.run_overlay(ctx);
         self.recording_bar(ctx);
+        self.poll_grab_ended(ctx);
         self.poll_finishing(ctx);
 
         if let Some(p) = self.open_video.take() {
