@@ -240,6 +240,37 @@ pub fn remote_session() -> bool {
     }
 }
 
+/// The picture shown under the cursor while dragging: the file's thumbnail from Windows' own
+/// thumbnail cache (nothing decoded here), up to 220 px, held near its bottom centre.
+#[cfg(windows)]
+unsafe fn set_drag_image(item: &windows::Win32::UI::Shell::IShellItem, data: &windows::Win32::System::Com::IDataObject) {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+    use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP, HGDIOBJ};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, IShellItemImageFactory, SHDRAGIMAGE, SIIGBF_RESIZETOFIT};
+    unsafe {
+        let Ok(factory) = item.cast::<IShellItemImageFactory>() else { return };
+        let Ok(hbm) = factory.GetImage(SIZE { cx: 220, cy: 220 }, SIIGBF_RESIZETOFIT) else { return };
+        let mut bm = BITMAP::default();
+        GetObjectW(HGDIOBJ(hbm.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+        let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) else {
+            let _ = DeleteObject(HGDIOBJ(hbm.0));
+            return;
+        };
+        let img = SHDRAGIMAGE {
+            sizeDragImage: SIZE { cx: bm.bmWidth, cy: bm.bmHeight },
+            ptOffset: POINT { x: bm.bmWidth / 2, y: bm.bmHeight - 8 },
+            hbmpDragImage: hbm,
+            crColorKey: COLORREF(0xFFFF_FFFF), // CLR_NONE: the bitmap's own alpha
+        };
+        // on success the helper owns the bitmap
+        if helper.InitializeFromBitmap(&img, data).is_err() {
+            let _ = DeleteObject(HGDIOBJ(hbm.0));
+        }
+    }
+}
+
 /// Drags a file out of the window, as Explorer does: to a folder, the desktop, a chat, an e-mail…
 /// Uses the shell's own data object for the file (the same one Explorer offers), so every drop
 /// target that takes files from Explorer takes it. Only copies: the capture stays in the gallery.
@@ -262,6 +293,7 @@ pub fn drag_file_out(hwnd: isize, path: &std::path::Path) -> bool {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None) else { return false };
         let Ok(data) = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return false };
+        set_drag_image(&item, &data);
         // no drop source of ours: the shell's default one (Esc cancels, button up drops)
         let effect = SHDoDragDrop(Some(HWND(hwnd as _)), &data, None::<&IDropSource>, DROPEFFECT_COPY).unwrap_or(DROPEFFECT_NONE);
         // the drag loop swallowed the button release: hand it to the window, or egui would go on

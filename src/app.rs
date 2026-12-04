@@ -81,6 +81,10 @@ pub struct App {
     confirm_delete: Option<PathBuf>,
     /// The main window, for dragging captures out of the gallery (0 in check/screenshot runs).
     main_hwnd: isize,
+    /// Where the gallery was scrolled to, put back when coming back from an editor.
+    gallery_scroll: f32,
+    /// An editor filled the window last frame (so the gallery's scroll is to be put back).
+    in_editor: bool,
     saved_pos: Option<Pos2>,
     shot: Option<ScreenshotState>,
     ffmpeg: Option<PathBuf>,
@@ -215,6 +219,8 @@ impl App {
             window_picker: None,
             confirm_delete: demo_delete,
             main_hwnd,
+            gallery_scroll: 0.0,
+            in_editor: false,
             saved_pos: None,
             shot: screenshot.map(|path| ScreenshotState { path, frames: 0, requested: false }),
             ffmpeg,
@@ -1104,7 +1110,12 @@ impl App {
             let mut open: Option<PathBuf> = None;
             let mut menu_action: Option<(u8, PathBuf)> = None;
             let mut drag_out: Option<PathBuf> = None;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut scroll = egui::ScrollArea::vertical().id_salt("gallery").auto_shrink([false, false]);
+            // back from an editor: where it was, not the top
+            if std::mem::take(&mut self.in_editor) {
+                scroll = scroll.vertical_scroll_offset(self.gallery_scroll);
+            }
+            let out = scroll.show(ui, |ui| {
                 for row in items.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
@@ -1173,6 +1184,7 @@ impl App {
                     ui.add_space(gap - 8.0);
                 }
             });
+            self.gallery_scroll = out.state.offset.y;
             if let Some(p) = open {
                 self.open_item(&p);
             }
@@ -2008,7 +2020,9 @@ impl eframe::App for App {
         self.poll_opening_video(ctx);
         if self.run_video_editor(ctx) {
             // the video editor fills the window
+            self.in_editor = true;
         } else if let Some(ed) = &mut self.editor {
+            self.in_editor = true;
             let events = ed.ui(ctx, &self.settings);
             for e in events {
                 match e {
