@@ -141,7 +141,7 @@ impl Style {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
     pub kind: ShapeKind,
     pub a: Pos2,
@@ -501,6 +501,8 @@ fn blur(pm: &mut Pixmap, r: Rect, radius: u32) {
     }
     let half = (radius / 2).max(1) as i64;
     let mut tmp = vec![[0f32; 4]; rw.max(rh)];
+    // one column buffer for the vertical passes, not one allocation per column
+    let mut col = vec![[0f32; 4]; rh];
     for _ in 0..2 {
         // horizontal
         for y in 0..rh {
@@ -508,7 +510,9 @@ fn blur(pm: &mut Pixmap, r: Rect, radius: u32) {
         }
         // vertical
         for x in 0..rw {
-            let mut col: Vec<[f32; 4]> = (0..rh).map(|y| buf[y * rw + x]).collect();
+            for y in 0..rh {
+                col[y] = buf[y * rw + x];
+            }
             box_line(&mut col, 1, rh, half, &mut tmp);
             for y in 0..rh {
                 buf[y * rw + x] = col[y];
@@ -524,6 +528,40 @@ fn blur(pm: &mut Pixmap, r: Rect, radius: u32) {
             data[i + 3] = a as u8;
             for c in 0..3 {
                 data[i + c] = v[c].round().clamp(0.0, a) as u8;
+            }
+        }
+    }
+}
+
+/// The same tent blur as `blur`, on one channel (a shadow's alpha).
+fn blur_alpha(buf: &mut [f32], w: usize, h: usize, radius: u32) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let r = (radius / 2).max(1) as i64;
+    let mut line = vec![0f32; w.max(h)];
+    let mut out = vec![0f32; w.max(h)];
+    let pass = |line: &mut [f32], out: &mut [f32], n: usize| {
+        let get = |i: i64| line[i.clamp(0, n as i64 - 1) as usize];
+        let win = (2 * r + 1) as f32;
+        let mut acc: f32 = (-r..=r).map(get).sum();
+        for i in 0..n as i64 {
+            out[i as usize] = acc / win;
+            acc += get(i + r + 1) - get(i - r);
+        }
+        line[..n].copy_from_slice(&out[..n]);
+    };
+    for _ in 0..2 {
+        for y in 0..h {
+            pass(&mut buf[y * w..(y + 1) * w], &mut out, w);
+        }
+        for x in 0..w {
+            for y in 0..h {
+                line[y] = buf[y * w + x];
+            }
+            pass(&mut line, &mut out, h);
+            for y in 0..h {
+                buf[y * w + x] = line[y];
             }
         }
     }
@@ -639,11 +677,12 @@ fn drop_shadow(pm: &mut Pixmap, s: &Shape, font: &FontArc, draw: impl Fn(&mut Pi
     }
     let Some(mut layer) = Pixmap::new(w, h) else { return };
     draw(&mut layer, s, egui::vec2(-x0, -y0));
-    // shrink-and-stretch ≈ a tent blur of the same radius
-    blur(&mut layer, Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32)), SHADOW_RADIUS);
+    // shrink-and-stretch ≈ a tent blur of the same radius; the silhouette is black, so only
+    // its alpha is blurred (a quarter of the work of blurring the four channels)
+    let mut alpha: Vec<f32> = layer.data().as_chunks::<4>().0.iter().map(|p| p[3] as f32).collect();
+    blur_alpha(&mut alpha, w as usize, h as usize, SHADOW_RADIUS);
     let (pw, ph) = (pm.width() as i64, pm.height() as i64);
     let (ox, oy) = (x0 as i64 + SHADOW_OFFSET as i64, y0 as i64 + SHADOW_OFFSET as i64);
-    let src = layer.data();
     let dst = pm.data_mut();
     for ly in 0..h as i64 {
         let py = oy + ly;
@@ -655,7 +694,7 @@ fn drop_shadow(pm: &mut Pixmap, s: &Shape, font: &FontArc, draw: impl Fn(&mut Pi
             if px < 0 || px >= pw {
                 continue;
             }
-            let a = src[((ly * w as i64 + lx) * 4 + 3) as usize] as f32 / 255.0 * SHADOW_LEVEL;
+            let a = alpha[(ly * w as i64 + lx) as usize].clamp(0.0, 255.0) / 255.0 * SHADOW_LEVEL;
             if a <= 0.0 {
                 continue;
             }
@@ -799,41 +838,46 @@ fn draw_vector(pm: &mut Pixmap, s: &Shape, font: &FontArc, offset: egui::Vec2, s
 pub fn render(base: &RgbaImage, shapes: &[Shape], font: &FontArc, skip: Option<usize>) -> Pixmap {
     let mut pm = pixmap_from_rgba(base);
     for (i, s) in shapes.iter().enumerate() {
-        if Some(i) == skip {
-            continue;
-        }
-        match s.kind {
-            ShapeKind::Blur => {
-                if s.style.pixelate {
-                    pixelate(&mut pm, s.rect(), s.style.blur_radius);
-                } else {
-                    blur(&mut pm, s.rect(), s.style.blur_radius);
-                }
-            }
-            ShapeKind::Highlight => highlight(&mut pm, s.rect(), s.style.color),
-            ShapeKind::Magnifier => {
-                if s.style.shadow {
-                    drop_shadow(&mut pm, s, font, |layer, s, off| {
-                        if let Some(p) = oval_path(s.rect()) {
-                            layer.fill_path(&p, &paint(Color32::BLACK, 1.0), FillRule::Winding, Transform::from_translate(off.x, off.y), None);
-                        }
-                    });
-                }
-                if let Some(p) = oval_path(s.rect()) {
-                    pm.fill_path(&p, &paint(Color32::WHITE, 1.0), FillRule::Winding, Transform::identity(), None);
-                }
-                magnify(&mut pm, s.rect(), s.style.zoom);
-                draw_vector(&mut pm, s, font, egui::Vec2::ZERO, false);
-            }
-            _ => {
-                if s.style.shadow && s.kind != ShapeKind::Text {
-                    drop_shadow(&mut pm, s, font, |layer, s, off| draw_vector(layer, s, font, off, true));
-                }
-                draw_vector(&mut pm, s, font, egui::Vec2::ZERO, false);
-            }
+        if Some(i) != skip {
+            draw_shape(&mut pm, s, font);
         }
     }
     pm
+}
+
+/// Bakes one shape onto the picture (in order: blur, highlighter and magnifier read what is
+/// already there).
+pub fn draw_shape(pm: &mut Pixmap, s: &Shape, font: &FontArc) {
+    match s.kind {
+        ShapeKind::Blur => {
+            if s.style.pixelate {
+                pixelate(pm, s.rect(), s.style.blur_radius);
+            } else {
+                blur(pm, s.rect(), s.style.blur_radius);
+            }
+        }
+        ShapeKind::Highlight => highlight(pm, s.rect(), s.style.color),
+        ShapeKind::Magnifier => {
+            if s.style.shadow {
+                drop_shadow(pm, s, font, |layer, s, off| {
+                    if let Some(p) = oval_path(s.rect()) {
+                        layer.fill_path(&p, &paint(Color32::BLACK, 1.0), FillRule::Winding, Transform::from_translate(off.x, off.y), None);
+                    }
+                });
+            }
+            if let Some(p) = oval_path(s.rect()) {
+                pm.fill_path(&p, &paint(Color32::WHITE, 1.0), FillRule::Winding, Transform::identity(), None);
+            }
+            magnify(pm, s.rect(), s.style.zoom);
+            draw_vector(pm, s, font, egui::Vec2::ZERO, false);
+        }
+        _ => {
+            if s.style.shadow && s.kind != ShapeKind::Text {
+                drop_shadow(pm, s, font, |layer, s, off| draw_vector(layer, s, font, off, true));
+            }
+            draw_vector(pm, s, font, egui::Vec2::ZERO, false);
+        }
+    }
 }
 
 /// Frame effect: light-grey border (3 px), rounded corners (20 px) and a soft drop shadow
