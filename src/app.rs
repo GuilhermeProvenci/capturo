@@ -79,6 +79,8 @@ pub struct App {
     show_settings: bool,
     window_picker: Option<Vec<WinInfo>>,
     confirm_delete: Option<PathBuf>,
+    /// The main window, for dragging captures out of the gallery (0 in check/screenshot runs).
+    main_hwnd: isize,
     saved_pos: Option<Pos2>,
     shot: Option<ScreenshotState>,
     ffmpeg: Option<PathBuf>,
@@ -153,12 +155,14 @@ impl App {
         let ffmpeg = if demo_no_ffmpeg { None } else { video::find_ffmpeg(&settings.ffmpeg_path) };
         *gallery.ffmpeg.lock().unwrap() = ffmpeg.clone();
         // the notification-area icon (not in check/screenshot runs)
+        let mut main_hwnd = 0;
         let tray_rx = if screenshot.is_none() {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
                 Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
                 _ => 0,
             };
+            main_hwnd = hwnd;
             if hwnd != 0 {
                 let rx = tray::init(ctx, hwnd);
                 if start_hidden {
@@ -185,6 +189,8 @@ impl App {
         } else {
             None
         };
+        // `--demo-delete` (with --screenshot): the delete question, for the first demo picture
+        let demo_delete = if screenshot.is_some() && std::env::args().any(|a| a == "--demo-delete") { gallery.items.first().map(|i| i.path.clone()) } else { None };
         App {
             settings,
             gallery,
@@ -207,7 +213,8 @@ impl App {
             // `--demo-settings` (with --screenshot) opens the settings window
             show_settings: screenshot.is_some() && std::env::args().any(|a| a == "--demo-settings"),
             window_picker: None,
-            confirm_delete: None,
+            confirm_delete: demo_delete,
+            main_hwnd,
             saved_pos: None,
             shot: screenshot.map(|path| ScreenshotState { path, frames: 0, requested: false }),
             ffmpeg,
@@ -243,6 +250,27 @@ impl App {
         } else {
             self.restore_main(ctx);
         }
+    }
+
+    /// Darkens the window behind a dialog and keeps clicks off it, so the dialog stands out;
+    /// then keeps the dialog `win_id` above it (call after showing the dialog).
+    fn modal_backdrop(ctx: &Context, name: &str) {
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new((name, "backdrop")))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(140));
+            });
+    }
+
+    /// After saving in an editor: the gallery stays on screen (not sent back to the tray).
+    fn stay_on_gallery(&mut self, ctx: &Context) {
+        self.from_tray = false;
+        self.to_tray_after_frames = 0;
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     fn quit(&mut self, ctx: &Context) {
@@ -382,6 +410,7 @@ impl App {
                     self.video_editor = None;
                     self.gallery.invalidate();
                     self.gallery.selected = Some(p.clone());
+                    self.stay_on_gallery(ctx);
                     let what = if p.extension().map(|e| e == "gif").unwrap_or(false) { "GIF salvo" } else { "Vídeo salvo" };
                     self.toast(format!("{what}: {}", p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
                 }
@@ -1074,12 +1103,13 @@ impl App {
             let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
             let mut open: Option<PathBuf> = None;
             let mut menu_action: Option<(u8, PathBuf)> = None;
+            let mut drag_out: Option<PathBuf> = None;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for row in items.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for it in row {
-                            let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                            let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click_and_drag());
                             let sel = self.gallery.selected.as_ref() == Some(&it.path);
                             let hovered = resp.hovered();
                             let p = ui.painter();
@@ -1109,6 +1139,11 @@ impl App {
                             }
                             if resp.double_clicked() {
                                 open = Some(it.path.clone());
+                            }
+                            // dragged past egui's threshold: hand the file to the system's drag
+                            if resp.drag_started_by(egui::PointerButton::Primary) {
+                                self.gallery.selected = Some(it.path.clone());
+                                drag_out = Some(it.path.clone());
                             }
                             resp.context_menu(|ui| {
                                 if it.kind == ItemKind::Image {
@@ -1140,6 +1175,12 @@ impl App {
             });
             if let Some(p) = open {
                 self.open_item(&p);
+            }
+            if let Some(p) = drag_out {
+                if !self.gallery.demo && self.main_hwnd != 0 && crate::winutil::drag_file_out(self.main_hwnd, &p) {
+                    // dropped in a folder of the same disk, Explorer may have made a copy here
+                    self.gallery.invalidate();
+                }
             }
             if let Some((a, p)) = menu_action {
                 if self.gallery.demo {
@@ -1175,12 +1216,23 @@ impl App {
         let mut install_update = false;
         let mut open_ffmpeg = false;
         let mut ffmpeg_changed = false;
-        egui::Window::new("Configurações")
+        Self::modal_backdrop(ctx, "settings");
+        let win_id = egui::Id::new("settings_window");
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.confirm_delete.is_none() {
+            open = false;
+        }
+        egui::Window::new(egui::RichText::new("Configurações").size(16.0).strong())
+            .id(win_id)
+            .order(egui::Order::Foreground)
+            .frame(egui::Frame::window(&ctx.style()).stroke(Stroke::new(1.5, ACCENT)))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(460.0)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            // starts centered, and can be dragged by its title bar
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
+            .constrain(true)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
                     let s = &mut self.settings;
@@ -1424,6 +1476,7 @@ impl App {
                 }
             }
         }
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, win_id));
         if changed && self.shot.is_none() {
             self.settings.save();
             self.gallery.invalidate();
@@ -1598,23 +1651,69 @@ impl App {
             }
         }
         if let Some(path) = self.confirm_delete.clone() {
-            let mut decision = None;
-            egui::Window::new("Excluir captura?")
+            let pal = ui_kit::palette(self.settings.dark_mode);
+            let screen = ctx.screen_rect();
+            // the rest of the window goes dark and stops taking clicks, so the question stands out
+            Self::modal_backdrop(ctx, "confirm_delete");
+            let win_id = egui::Id::new("confirm_delete");
+            let mut decision = ctx.input(|i| {
+                if i.key_pressed(egui::Key::Enter) {
+                    Some(true)
+                } else if i.key_pressed(egui::Key::Escape) {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
+            let mut open = true;
+            egui::Window::new(egui::RichText::new("Excluir captura?").size(16.0).strong())
+                .id(win_id)
+                .order(egui::Order::Foreground)
+                .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2Zero::zero())
+                // starts centered; can be dragged by its title bar
+                .pivot(Align2::CENTER_CENTER)
+                .default_pos(screen.center())
+                .constrain(true)
+                .frame(egui::Frame::window(&ctx.style()).stroke(Stroke::new(1.5, DANGER)).inner_margin(egui::Margin::same(16)))
                 .show(ctx, |ui| {
-                    ui.label(path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
-                    ui.add_space(6.0);
+                    ui.set_width(340.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(egui::RichText::new("Excluir").color(Color32::WHITE)).fill(DANGER)).clicked() {
+                        let (r, _) = ui.allocate_exact_size(vec2(96.0, 72.0), Sense::hover());
+                        ui.painter().rect_filled(r, CornerRadius::same(8), pal.canvas);
+                        if let Some(t) = self.gallery.thumbs.get(&path) {
+                            let sz = t.size_vec2();
+                            let k = (r.width() / sz.x).min(r.height() / sz.y);
+                            ui.painter().image(t.id(), Rect::from_center_size(r.center(), sz * k), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        } else {
+                            ui_kit::draw_icon(ui.painter(), Rect::from_center_size(r.center(), vec2(28.0, 28.0)), Icon::Trash, pal.muted);
+                        }
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).strong()).wrap());
+                            ui.add_space(4.0);
+                            let where_to = if self.settings.use_recycle_bin { "Vai para a Lixeira." } else { "Será apagada de vez (a Lixeira está desligada nas Configurações)." };
+                            ui.add(egui::Label::new(egui::RichText::new(where_to).size(12.0).color(pal.muted)).wrap());
+                        });
+                    });
+                    ui.add_space(12.0);
+                    // a row as tall as the buttons, right-aligned (not the rest of the window)
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let del = ui.add(egui::Button::new(egui::RichText::new("  Excluir  ").color(Color32::WHITE).strong()).fill(DANGER).min_size(vec2(0.0, 30.0)));
+                        if del.clicked() {
                             decision = Some(true);
                         }
-                        if ui.button("Cancelar").clicked() {
+                        if ui.add(egui::Button::new("  Cancelar  ").min_size(vec2(0.0, 30.0))).clicked() {
                             decision = Some(false);
                         }
                     });
+                    ui.label(egui::RichText::new("Enter exclui · Esc cancela").size(11.0).color(pal.muted));
                 });
+            // above the dark backdrop even after a click on it
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, win_id));
+            if !open {
+                decision = Some(false);
+            }
             match decision {
                 Some(true) => {
                     self.confirm_delete = None;
@@ -1918,10 +2017,13 @@ impl eframe::App for App {
                         self.gallery.invalidate();
                     }
                     EditorEvent::Saved(p) => {
+                        // saved: back to the gallery, with the picture picked out
                         self.gallery.invalidate();
                         if p.starts_with(&self.settings.folder) {
                             self.gallery.selected = Some(p);
                         }
+                        self.editor = None;
+                        self.stay_on_gallery(ctx);
                     }
                     EditorEvent::Toast(t) => self.toast(t),
                 }

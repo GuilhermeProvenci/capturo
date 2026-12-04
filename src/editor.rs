@@ -48,6 +48,8 @@ pub struct Editor {
     last_scale: f32,
     tex: Option<TextureHandle>,
     dirty: bool,
+    /// The picture with the shapes that did not change lately already drawn on it.
+    baked: Option<Baked>,
     pub modified: bool,
     font: FontArc,
     next_number: u32,
@@ -57,6 +59,54 @@ pub struct Editor {
     confirm_close: bool,
     /// The user's shortcuts (a copy of settings.shortcuts), for the help texts.
     keys: BTreeMap<String, String>,
+}
+
+/// Shapes drawn once and kept: while one shape is drawn or moved, only it (and those above
+/// it) are drawn again each frame, not every arrow and its blurred shadow.
+struct Baked {
+    base: Arc<RgbaImage>,
+    shapes: Vec<Shape>,
+    pm: tiny_skia::Pixmap,
+}
+
+impl Editor {
+    /// The picture with every shape but `skip` (the text being typed), drawn from the cache.
+    fn render_cached(&mut self) -> tiny_skia::Pixmap {
+        let stop = self.editing.unwrap_or(usize::MAX).min(self.shapes.len());
+        // how many leading shapes are unchanged since the last frame: those go in the cache
+        let keep = match &self.baked {
+            Some(b) if Arc::ptr_eq(&b.base, &self.base) => b.shapes.iter().zip(&self.shapes[..stop]).take_while(|(x, y)| x == y).count(),
+            _ => 0,
+        };
+        // the shape being drawn, moved or restyled is the selected one (a new one is the last):
+        // everything below it goes in the cache, it and those above are drawn each frame
+        let hot = self.selected.unwrap_or(usize::MAX).min(stop.saturating_sub(1));
+        let want = hot.max(keep);
+        let reuse = matches!(&self.baked, Some(b) if Arc::ptr_eq(&b.base, &self.base) && b.shapes.len() == keep);
+        if !reuse {
+            // start over from the cache's prefix that is still right, or from the bare picture
+            self.baked = Some(Baked { base: self.base.clone(), shapes: Vec::new(), pm: render::pixmap_from_rgba(&self.base) });
+            if keep > 0 {
+                let b = self.baked.as_mut().unwrap();
+                for s in &self.shapes[..keep] {
+                    render::draw_shape(&mut b.pm, s, &self.font);
+                }
+                b.shapes.extend_from_slice(&self.shapes[..keep]);
+            }
+        }
+        let b = self.baked.as_mut().unwrap();
+        for s in &self.shapes[b.shapes.len()..want] {
+            render::draw_shape(&mut b.pm, s, &self.font);
+        }
+        b.shapes.extend_from_slice(&self.shapes[b.shapes.len()..want]);
+        let mut pm = b.pm.clone();
+        for (i, s) in self.shapes.iter().enumerate().skip(want) {
+            if Some(i) != self.editing {
+                render::draw_shape(&mut pm, s, &self.font);
+            }
+        }
+        pm
+    }
 }
 
 const PALETTE: [Color32; 10] = [
@@ -138,6 +188,7 @@ impl Editor {
             last_scale: 1.0,
             tex: None,
             dirty: true,
+            baked: None,
             modified: false,
             font,
             next_number: 1,
@@ -330,7 +381,7 @@ impl Editor {
         self.shortcuts(ctx, settings, &mut events);
 
         if self.dirty {
-            let pm = render::render(&self.base, &self.shapes, &self.font, self.editing);
+            let pm = self.render_cached();
             let ci = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
             match &mut self.tex {
                 Some(t) => t.set(ci, TextureOptions::LINEAR),
@@ -468,7 +519,10 @@ impl Editor {
             egui::Window::new("Salvar alterações?")
                 .collapsible(false)
                 .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .pivot(Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
+                .constrain(true)
                 .show(ctx, |ui| {
                     ui.label("Esta imagem tem alterações que ainda não foram salvas.");
                     ui.add_space(6.0);

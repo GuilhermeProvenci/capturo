@@ -239,3 +239,43 @@ pub fn remote_session() -> bool {
         false
     }
 }
+
+/// Drags a file out of the window, as Explorer does: to a folder, the desktop, a chat, an e-mail…
+/// Uses the shell's own data object for the file (the same one Explorer offers), so every drop
+/// target that takes files from Explorer takes it. Only copies: the capture stays in the gallery.
+/// Blocks (the system runs its drag loop) until the file is dropped or the drag is cancelled.
+/// Returns true when it was dropped somewhere.
+pub fn drag_file_out(hwnd: isize, path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::IDataObject;
+        use windows::Win32::System::Ole::{IDropSource, OleInitialize, DROPEFFECT_COPY, DROPEFFECT_NONE};
+        use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SHDoDragDrop, BHID_DataObject};
+        use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_LBUTTONUP};
+
+        // winit already set OLE up on this thread (for files dropped in); this is a no-op then
+        let _ = OleInitialize(None);
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None) else { return false };
+        let Ok(data) = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return false };
+        // no drop source of ours: the shell's default one (Esc cancels, button up drops)
+        let effect = SHDoDragDrop(Some(HWND(hwnd as _)), &data, None::<&IDropSource>, DROPEFFECT_COPY).unwrap_or(DROPEFFECT_NONE);
+        // the drag loop swallowed the button release: hand it to the window, or egui would go on
+        // thinking the button is still down (and the card still being dragged)
+        let mut pt = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        ScreenToClient(hwnd as _, &mut pt);
+        let lp = ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize;
+        PostMessageW(hwnd as _, WM_LBUTTONUP, 0, lp);
+        effect != DROPEFFECT_NONE
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, path);
+        false
+    }
+}
