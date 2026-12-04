@@ -240,29 +240,96 @@ pub fn remote_session() -> bool {
     }
 }
 
-/// The picture shown under the cursor while dragging: the file's thumbnail from Windows' own
-/// thumbnail cache (nothing decoded here), up to 220 px, held near its bottom centre.
-#[cfg(windows)]
-unsafe fn set_drag_image(item: &windows::Win32::UI::Shell::IShellItem, data: &windows::Win32::System::Com::IDataObject) {
-    use windows::core::Interface;
-    use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
-    use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP, HGDIOBJ};
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, IShellItemImageFactory, SHDRAGIMAGE, SIIGBF_RESIZETOFIT};
+/// The file's thumbnail from Windows' own cache (nothing decoded here), fitted in `w`×`h`, as a
+/// premultiplied pixmap.
+pub fn shell_thumbnail(path: &std::path::Path, w: u32, h: u32) -> Option<tiny_skia::Pixmap> {
+    #[cfg(windows)]
     unsafe {
-        let Ok(factory) = item.cast::<IShellItemImageFactory>() else { return };
-        let Ok(hbm) = factory.GetImage(SIZE { cx: 220, cy: 220 }, SIIGBF_RESIZETOFIT) else { return };
-        let mut bm = BITMAP::default();
-        GetObjectW(HGDIOBJ(hbm.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{Interface, PCWSTR};
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, DIBSECTION, HGDIOBJ};
+        use windows::Win32::UI::Shell::{IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let hbm = item.cast::<IShellItemImageFactory>().ok()?.GetImage(SIZE { cx: w as i32, cy: h as i32 }, SIIGBF_RESIZETOFIT).ok()?;
+        let mut ds = DIBSECTION::default();
+        let ok = GetObjectW(HGDIOBJ(hbm.0), std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _)) > 0;
+        let bm = ds.dsBm;
+        let pm = if ok && bm.bmBitsPixel == 32 && !bm.bmBits.is_null() && bm.bmWidth > 0 && bm.bmHeight > 0 {
+            let (bw, bh) = (bm.bmWidth as usize, bm.bmHeight as usize);
+            let src = std::slice::from_raw_parts(bm.bmBits as *const u8, bw * bh * 4);
+            // all-zero alpha: a picture without alpha, opaque
+            let opaque = src.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+            let mut data = vec![0u8; bw * bh * 4];
+            for y in 0..bh {
+                // a positive height is a bottom-up bitmap
+                let sy = if ds.dsBmih.biHeight > 0 { bh - 1 - y } else { y };
+                for x in 0..bw {
+                    let (si, di) = ((sy * bw + x) * 4, (y * bw + x) * 4);
+                    let a = if opaque { 255 } else { src[si + 3] };
+                    // BGRA → RGBA; premultiplied, so no colour can exceed alpha
+                    data[di] = src[si + 2].min(a);
+                    data[di + 1] = src[si + 1].min(a);
+                    data[di + 2] = src[si].min(a);
+                    data[di + 3] = a;
+                }
+            }
+            tiny_skia::IntSize::from_wh(bw as u32, bh as u32).and_then(|sz| tiny_skia::Pixmap::from_vec(data, sz))
+        } else {
+            None
+        };
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+        pm
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, w, h);
+        None
+    }
+}
+
+/// Makes `card` (premultiplied) the picture under the cursor for this drag, the cursor at
+/// `hot` (pixels from its top left).
+#[cfg(windows)]
+unsafe fn set_drag_image(card: &tiny_skia::Pixmap, hot: (i32, i32), data: &windows::Win32::System::Com::IDataObject) {
+    use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+    use windows::Win32::Graphics::Gdi::{CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE};
+    unsafe {
+        let (w, h) = (card.width() as i32, card.height() as i32);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let Ok(hbm) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else { return };
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(hbm.0));
+            return;
+        }
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(card.data().as_chunks::<4>().0) {
+            *d = [s[2], s[1], s[0], s[3]]; // RGBA → BGRA, both premultiplied
+        }
         let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) else {
             let _ = DeleteObject(HGDIOBJ(hbm.0));
             return;
         };
         let img = SHDRAGIMAGE {
-            sizeDragImage: SIZE { cx: bm.bmWidth, cy: bm.bmHeight },
-            ptOffset: POINT { x: bm.bmWidth / 2, y: bm.bmHeight - 8 },
+            sizeDragImage: SIZE { cx: w, cy: h },
+            ptOffset: POINT { x: hot.0, y: hot.1 },
             hbmpDragImage: hbm,
-            crColorKey: COLORREF(0xFFFF_FFFF), // CLR_NONE: the bitmap's own alpha
+            crColorKey: COLORREF(0xFFFF_FFFF), // CLR_NONE: per-pixel alpha
         };
         // on success the helper owns the bitmap
         if helper.InitializeFromBitmap(&img, data).is_err() {
@@ -276,7 +343,7 @@ unsafe fn set_drag_image(item: &windows::Win32::UI::Shell::IShellItem, data: &wi
 /// target that takes files from Explorer takes it. Only copies: the capture stays in the gallery.
 /// Blocks (the system runs its drag loop) until the file is dropped or the drag is cancelled.
 /// Returns true when it was dropped somewhere.
-pub fn drag_file_out(hwnd: isize, path: &std::path::Path) -> bool {
+pub fn drag_file_out(hwnd: isize, path: &std::path::Path, card: Option<(&tiny_skia::Pixmap, (i32, i32))>) -> bool {
     #[cfg(windows)]
     unsafe {
         use std::os::windows::ffi::OsStrExt;
@@ -293,7 +360,10 @@ pub fn drag_file_out(hwnd: isize, path: &std::path::Path) -> bool {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None) else { return false };
         let Ok(data) = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return false };
-        set_drag_image(&item, &data);
+        // our card under the cursor; without one, the shell makes its own
+        if let Some((pm, hot)) = card {
+            set_drag_image(pm, hot, &data);
+        }
         // no drop source of ours: the shell's default one (Esc cancels, button up drops)
         let effect = SHDoDragDrop(Some(HWND(hwnd as _)), &data, None::<&IDropSource>, DROPEFFECT_COPY).unwrap_or(DROPEFFECT_NONE);
         // the drag loop swallowed the button release: hand it to the window, or egui would go on
@@ -307,7 +377,7 @@ pub fn drag_file_out(hwnd: isize, path: &std::path::Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, path);
+        let _ = (hwnd, path, card);
         false
     }
 }

@@ -1189,7 +1189,13 @@ impl App {
                 self.open_item(&p);
             }
             if let Some(p) = drag_out {
-                if !self.gallery.demo && self.main_hwnd != 0 && crate::winutil::drag_file_out(self.main_hwnd, &p) {
+                // the card under the cursor: made once, from Windows' thumbnail cache
+                let ppp = ctx.pixels_per_point();
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let card = crate::winutil::shell_thumbnail(&p, (220.0 * ppp) as u32, (150.0 * ppp) as u32).and_then(|t| crate::render::drag_card(&t, &name, &self.font, self.settings.dark_mode, ppp));
+                // the cursor on the middle of the picture
+                let hot = card.as_ref().map(|c| (c.width() as i32 / 2, (c.height() as f32 * 0.42) as i32)).unwrap_or((0, 0));
+                if !self.gallery.demo && self.main_hwnd != 0 && crate::winutil::drag_file_out(self.main_hwnd, &p, card.as_ref().map(|c| (c, hot))) {
                     // dropped in a folder of the same disk, Explorer may have made a copy here
                     self.gallery.invalidate();
                 }

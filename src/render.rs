@@ -916,3 +916,53 @@ pub fn apply_frame(img: &RgbaImage) -> RgbaImage {
     }
     rgba_from_pixmap(&pm)
 }
+
+/// The card that follows the cursor while a capture is dragged out of the gallery: the
+/// thumbnail with rounded corners on a panel with an accent border, the file name under it and
+/// a soft shadow. `thumb` is premultiplied, already fitted by the shell; `scale` = pixels per
+/// point. Made once per drag (a few hundred pixels square).
+pub fn drag_card(thumb: &Pixmap, name: &str, font: &FontArc, dark: bool, scale: f32) -> Option<Pixmap> {
+    let s = scale.clamp(1.0, 4.0);
+    let (pad, shadow, text_px, text_h) = (8.0 * s, 12.0 * s, 12.5 * s, 26.0 * s);
+    let (tw, th) = (thumb.width() as f32, thumb.height() as f32);
+    let card = Rect::from_min_size(Pos2::new(shadow, shadow), egui::vec2((tw + 2.0 * pad).max(120.0 * s), th + 2.0 * pad + text_h));
+    let mut pm = Pixmap::new((card.max.x + shadow).ceil() as u32, (card.max.y + shadow).ceil() as u32)?;
+
+    // shadow: the card's shape in black, a little lower, softened
+    if let Some(p) = rounded_rect_path(card.translate(egui::vec2(0.0, 3.0 * s)), 12.0 * s) {
+        pm.fill_path(&p, &paint(Color32::BLACK, 0.45), FillRule::Winding, Transform::identity(), None);
+    }
+    let whole = Rect::from_min_size(Pos2::ZERO, egui::vec2(pm.width() as f32, pm.height() as f32));
+    blur(&mut pm, whole, (10.0 * s) as u32);
+
+    let (bg, fg) = if dark { (Color32::from_rgb(32, 35, 42), Color32::from_rgb(236, 238, 242)) } else { (Color32::WHITE, Color32::from_rgb(30, 33, 40)) };
+    if let Some(p) = rounded_rect_path(card, 12.0 * s) {
+        pm.fill_path(&p, &paint(bg, 1.0), FillRule::Winding, Transform::identity(), None);
+        pm.stroke_path(&p, &paint(crate::ui_kit::ACCENT, 1.0), &stroke(1.5 * s), Transform::identity(), None);
+    }
+    // the thumbnail, centred, clipped to rounded corners
+    let tx = card.center().x - tw / 2.0;
+    let ty = card.min.y + pad;
+    if let Some(p) = rounded_rect_path(Rect::from_min_size(Pos2::new(tx, ty), egui::vec2(tw, th)), 7.0 * s) {
+        let pattern = tiny_skia::Pattern::new(thumb.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Nearest, 1.0, Transform::from_translate(tx, ty));
+        let paint = Paint { shader: pattern, anti_alias: true, ..Paint::default() };
+        pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    // the name, cut with … to fit
+    let max_w = card.width() - 2.0 * pad;
+    let mut label = name.to_string();
+    if measure_text(font, &label, text_px).0 > max_w {
+        let chars: Vec<char> = name.chars().collect();
+        let mut n = chars.len();
+        while n > 1 {
+            n -= 1;
+            label = chars[..n].iter().collect::<String>() + "…";
+            if measure_text(font, &label, text_px).0 <= max_w {
+                break;
+            }
+        }
+    }
+    let (lw, lh) = measure_text(font, &label, text_px);
+    draw_text(&mut pm, font, &label, card.center().x - lw / 2.0, card.max.y - text_h / 2.0 - lh / 2.0 - 2.0 * s, text_px, fg);
+    Some(pm)
+}
